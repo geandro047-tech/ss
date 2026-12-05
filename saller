@@ -1,11 +1,14 @@
 -- ============================================================================
--- PS99 BOOTH SELLER v1.2 (NO BUYING | AUTO BOOTH OPEN + MAIL + ALLOWLIST)
+-- PS99 BOOTH SELLER v1.4 (AUTO PLAZA HOP + AUTO CLAIM BOOTH + TRADE BY USERID)
 -- ============================================================================
-local SCRIPT_VERSION = "v1.2 Seller"
+local SCRIPT_VERSION = "v1.4 Seller"
 local PLAZA_PLACE_ID = 15502339080
 local SCAN_INTERVAL = 2.0
-local MAIL_INTERVAL = 4.0
 local MAX_SELLER_LOG = 250
+local MIN_FREE_SLOTS_TARGET = 4
+local RELOCATE_BELOW_SLOTS = 2
+local TRADE_BATCH_BUYS = 20
+local TRADE_PROFIT_THRESHOLD = 10000000 -- 10 млн
 
 local function ClearTable(tbl)
 	if type(tbl) ~= "table" then return end
@@ -13,9 +16,7 @@ local function ClearTable(tbl)
 		pcall(table.clear, tbl)
 		return
 	end
-	for k in pairs(tbl) do
-		tbl[k] = nil
-	end
+	for k in pairs(tbl) do tbl[k] = nil end
 end
 
 local function SafeGetEnv()
@@ -111,16 +112,10 @@ if type(fn) == "function" then fn() end
 ]], src)
 
 	for _, fn in ipairs({
-		queue_on_teleport,
-		queueonteleport,
-		env.queue_on_teleport,
-		syn and syn.queue_on_teleport,
-		fluxus and fluxus.queue_on_teleport,
-		real and real.queue_on_teleport,
+		queue_on_teleport, queueonteleport, env.queue_on_teleport,
+		syn and syn.queue_on_teleport, fluxus and fluxus.queue_on_teleport, real and real.queue_on_teleport,
 	}) do
-		if type(fn) == "function" then
-			pcall(fn, payload)
-		end
+		if type(fn) == "function" then pcall(fn, payload) end
 	end
 end
 
@@ -129,11 +124,12 @@ local Connections = {}
 local GuiRoot = nil
 local Busy = false
 local Hopping = false
+local LastBoothTryAt = 0
 local StatusLine = "Запуск Seller..."
 local RefreshUI = function() end
 local AddLogRow = function() end
 local RebuildSellList = function() end
-local MarketUI = { Built = false, SearchQuery = "", SelectedCat = "Auto", ManualPrice = "", RapPercent = "105%", Pages = {} }
+local MarketUI = { Built = false, Pages = {} }
 
 local function Track(conn)
 	if conn and type(conn.Disconnect) == "function" then
@@ -173,11 +169,19 @@ local function SetStatus(msg)
 end
 
 -- ============================================================================
--- КАТЕГОРИИ И ФОРМАТЫ (КАК В SNIPER)
+-- КАТЕГОРИИ И ПОДРАЗДЕЛЫ (КАК В SNIPER)
 -- ============================================================================
 local ALL_CATEGORIES = {
 	"Pet", "Enchant", "Egg", "Lootbox", "Cards",
 	"Ultimate", "Booth", "Hoverboard", "Misc", "Potion"
+}
+
+local PET_SUBRULES = {
+	"All Huges",
+	"All Titanics",
+	"All Gargantuans",
+	"All Exclusives",
+	"All Non Big Exclusives",
 }
 
 local ClassAliases = {
@@ -228,104 +232,18 @@ local function ParseRapPercent(s)
 	local num = tonumber(numStr)
 	if not num then return nil, nil end
 	local pct = num
-	if signChar == "+" then
-		pct = 100 + num
-	elseif signChar == "-" then
-		pct = math.max(0, 100 - num)
-	end
+	if signChar == "+" then pct = 100 + num
+	elseif signChar == "-" then pct = math.max(0, 100 - num) end
 	if pct < 0 or pct > 1000 then return nil, nil end
 	local fmt = (pct % 1 == 0 and ("%d%%"):format(pct)) or (tostring(pct) .. "%")
 	return pct, fmt
 end
 
 -- ============================================================================
--- ПОДКЛЮЧЕНИЕ К ПУСТОМУ СЕРВЕРУ TRADING PLAZA
--- ============================================================================
-local function HttpGetRaw(url)
-	local req = (syn and syn.request) or http_request or request or (http and http.request)
-	if type(req) == "function" then
-		local ok, resp = pcall(function()
-			return req({ Url = url, Method = "GET", Headers = { ["Accept"] = "application/json" } })
-		end)
-		if ok and type(resp) == "table" and type(resp.Body) == "string" and #resp.Body > 0 then
-			return resp.Body
-		end
-	end
-	if type(game.HttpGet) == "function" then
-		local ok, body = pcall(function() return game:HttpGet(url) end)
-		if ok and type(body) == "string" and #body > 0 then
-			return body
-		end
-	end
-	return nil
-end
-
-local function JoinEmptyPlazaServer()
-	if Hopping or not Alive then return end
-	Hopping = true
-	SetStatus("Поиск пустого сервера Trading Plaza...")
-	QueueSellerOnTeleport()
-
-	local candidates = {}
-	local cursor = ""
-	for _ = 1, 3 do
-		local url = string.format(
-			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s",
-			PLAZA_PLACE_ID,
-			cursor ~= "" and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
-		)
-		local raw = HttpGetRaw(url)
-		if not raw then break end
-		local ok, dec = pcall(function() return HttpService:JSONDecode(raw) end)
-		if not ok or type(dec) ~= "table" or type(dec.data) ~= "table" then break end
-
-		for _, srv in ipairs(dec.data) do
-			if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= game.JobId then
-				local playing = tonumber(srv.playing) or 0
-				local maxPlayers = tonumber(srv.maxPlayers) or 40
-				if playing > 0 and playing < maxPlayers then
-					candidates[#candidates + 1] = { id = srv.id, playing = playing }
-				end
-			end
-		end
-
-		if #candidates >= 5 then break end
-		if type(dec.nextPageCursor) == "string" and dec.nextPageCursor ~= "" then
-			cursor = dec.nextPageCursor
-		else
-			break
-		end
-	end
-
-	table.sort(candidates, function(a, b) return a.playing < b.playing end)
-
-	local lp = LocalPlayer or Players.LocalPlayer
-	if #candidates > 0 and lp then
-		local pick = candidates[math.random(math.min(#candidates, 3))]
-		SetStatus(string.format("Прыжок на пустой сервер (%d чел.)...", pick.playing))
-		local okTp = pcall(function()
-			TeleportService:TeleportToPlaceInstance(PLAZA_PLACE_ID, pick.id, lp)
-		end)
-		if not okTp then
-			pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
-		end
-	else
-		SetStatus("Пустые сервера не найдены, обычный телепорт в Plaza...")
-		if lp then
-			pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
-		end
-	end
-
-	task.delay(6, function()
-		Hopping = false
-		pcall(RefreshUI)
-	end)
-end
-
--- ============================================================================
--- СОХРАНЕНИЯ (JSON + ENV)
+-- СОХРАНЕНИЯ И МОСТ ТРЕЙДОВ (JSON + ENV)
 -- ============================================================================
 local SavePath = "ps99_seller_shared_v1.json"
+local BridgePath = "ps99_trade_bridge_v1.json"
 
 local function ReadJsonFile(path)
 	if type(isfile) == "function" and type(readfile) == "function" then
@@ -381,19 +299,31 @@ local function DefaultSellerState()
 	for _, cat in ipairs(ALL_CATEGORIES) do
 		catDefaults[cat] = {
 			enabled = true,
+			autoSubrules = false,
+			manualPrice = "",
+			rapPercent = "105%",
+		}
+	end
+	local petSub = {}
+	for _, subName in ipairs(PET_SUBRULES) do
+		petSub[subName] = {
+			enabled = false,
 			manualPrice = "",
 			rapPercent = "105%",
 		}
 	end
 	return {
-		autoMailClaim = true,
-		autoList = true,
 		paused = false,
+		autoJoinPlaza = true,
+		autoOpenBooth = true,
+		minFreeSlots = MIN_FREE_SLOTS_TARGET,
+		relocateBelowSlots = RELOCATE_BELOW_SLOTS,
+		trustedUserIds = {},
 		categories = catDefaults,
-		-- items[normName]: только те предметы, которые выбраны вручную или пришли почтой
+		petSubrules = petSub,
 		items = {},
 		logs = {},
-		stats = { claimed = 0, listed = 0, relisted = 0 },
+		stats = { tradedIn = 0, listed = 0, relisted = 0, relocated = 0 },
 	}
 end
 
@@ -405,17 +335,40 @@ local function LoadSellerState()
 	end
 	if type(raw) ~= "table" then return d end
 
-	if type(raw.autoMailClaim) == "boolean" then d.autoMailClaim = raw.autoMailClaim end
-	if type(raw.autoList) == "boolean" then d.autoList = raw.autoList end
 	if type(raw.paused) == "boolean" then d.paused = raw.paused end
+	if type(raw.autoJoinPlaza) == "boolean" then d.autoJoinPlaza = raw.autoJoinPlaza end
+	if type(raw.autoOpenBooth) == "boolean" then d.autoOpenBooth = raw.autoOpenBooth end
+	if type(raw.minFreeSlots) == "number" then d.minFreeSlots = math.max(2, math.floor(raw.minFreeSlots)) end
+	if type(raw.relocateBelowSlots) == "number" then d.relocateBelowSlots = math.max(1, math.floor(raw.relocateBelowSlots)) end
+
+	if type(raw.trustedUserIds) == "table" then
+		for uidKey, allowed in pairs(raw.trustedUserIds) do
+			local numId = tonumber(tostring(uidKey):match("%d+"))
+			if numId and allowed == true then
+				d.trustedUserIds[tostring(numId)] = true
+			end
+		end
+	end
 
 	if type(raw.categories) == "table" then
 		for _, cat in ipairs(ALL_CATEGORIES) do
 			local cRaw = raw.categories[cat]
 			if type(cRaw) == "table" then
 				if type(cRaw.enabled) == "boolean" then d.categories[cat].enabled = cRaw.enabled end
+				if type(cRaw.autoSubrules) == "boolean" then d.categories[cat].autoSubrules = cRaw.autoSubrules end
 				if type(cRaw.manualPrice) == "string" then d.categories[cat].manualPrice = cRaw.manualPrice end
 				if type(cRaw.rapPercent) == "string" and cRaw.rapPercent ~= "" then d.categories[cat].rapPercent = cRaw.rapPercent end
+			end
+		end
+	end
+
+	if type(raw.petSubrules) == "table" then
+		for _, subName in ipairs(PET_SUBRULES) do
+			local sRaw = raw.petSubrules[subName]
+			if type(sRaw) == "table" then
+				if type(sRaw.enabled) == "boolean" then d.petSubrules[subName].enabled = sRaw.enabled end
+				if type(sRaw.manualPrice) == "string" then d.petSubrules[subName].manualPrice = sRaw.manualPrice end
+				if type(sRaw.rapPercent) == "string" and sRaw.rapPercent ~= "" then d.petSubrules[subName].rapPercent = sRaw.rapPercent end
 			end
 		end
 	end
@@ -429,7 +382,7 @@ local function LoadSellerState()
 					enabled = v.enabled ~= false,
 					manualPrice = tostring(v.manualPrice or ""),
 					rapPercent = tostring(v.rapPercent or "105%"),
-					fromMail = v.fromMail == true,
+					fromTrade = v.fromTrade == true,
 				}
 			end
 		end
@@ -470,34 +423,367 @@ local function PushLog(kind, text)
 	pcall(RefreshUI)
 end
 
--- Регистрация предмета в белом списке (из почты или вручную)
-local function AllowItemForSale(itemName, rawCategory, fromMail)
+local function AllowItemForSale(itemName, rawCategory, fromTrade)
 	local cleanName = tostring(itemName or ""):gsub("^%s+", ""):gsub("%s+$", "")
 	if cleanName == "" then return false end
 	local key = NormalizeName(cleanName)
 	if key == "" then return false end
 	local cat = NormalizeCategory(rawCategory)
 	local catCfg = SellerState.categories[cat]
-
-	local existing = SellerState.items[key]
-	if existing then
-		if fromMail then existing.fromMail = true end
+	if SellerState.items[key] then
+		if fromTrade then SellerState.items[key].fromTrade = true end
 		return false
 	end
-
 	SellerState.items[key] = {
 		name = cleanName,
 		category = cat,
 		enabled = true,
 		manualPrice = "",
 		rapPercent = (catCfg and catCfg.rapPercent) or "105%",
-		fromMail = fromMail == true,
+		fromTrade = fromTrade == true,
 	}
 	return true
 end
 
 -- ============================================================================
--- СИНХРОНИЗАЦИЯ МАРКЕТА И RAP (КАК В SNIPER)
+-- МОСТ ДЛЯ ПЕРЕДАЧИ ТРЕЙДОМ СО СНАЙПЕРА НА ПРОДАВЦА
+-- ============================================================================
+local function SyncSellerBridge()
+	local lp = LocalPlayer or Players.LocalPlayer
+	local bridge = ReadJsonFile(BridgePath) or env.PS99_TRADE_BRIDGE or {}
+	bridge.sellerUserId = lp and lp.UserId or bridge.sellerUserId
+	bridge.sellerName = lp and lp.Name or bridge.sellerName
+	bridge.sellerJobId = (game.PlaceId == PLAZA_PLACE_ID and type(game.JobId) == "string" and game.JobId ~= "") and game.JobId or bridge.sellerJobId
+	bridge.sellerUpdatedAt = os.time()
+	bridge.minFreeSlots = SellerState.minFreeSlots or MIN_FREE_SLOTS_TARGET
+	bridge.batchBuys = TRADE_BATCH_BUYS
+	bridge.profitThreshold = TRADE_PROFIT_THRESHOLD
+	env.PS99_TRADE_BRIDGE = bridge
+	WriteJsonFile(BridgePath, bridge)
+end
+
+-- ============================================================================
+-- ПЕРЕХОД ИЗ ОСНОВНОГО МИРА В PLAZA + КОНТРОЛЬ 4+ СВОБОДНЫХ СЛОТОВ
+-- ============================================================================
+local function HttpGetRaw(url)
+	local req = (syn and syn.request) or http_request or request or (http and http.request)
+	if type(req) == "function" then
+		local ok, resp = pcall(function()
+			return req({ Url = url, Method = "GET", Headers = { ["Accept"] = "application/json" } })
+		end)
+		if ok and type(resp) == "table" and type(resp.Body) == "string" and #resp.Body > 0 then
+			return resp.Body
+		end
+	end
+	if type(game.HttpGet) == "function" then
+		local ok, body = pcall(function() return game:HttpGet(url) end)
+		if ok and type(body) == "string" and #body > 0 then
+			return body
+		end
+	end
+	return nil
+end
+
+local function EstimateCurrentFreeSlots()
+	local maxPl = tonumber(Players.MaxPlayers) or 40
+	local curPl = #Players:GetPlayers()
+	return math.max(0, maxPl - curPl)
+end
+
+local function PickServerWithFreeSlots(minFree)
+	local reqFree = tonumber(minFree) or MIN_FREE_SLOTS_TARGET
+	local pool = {}
+
+	for _, order in ipairs({ "Asc", "Desc" }) do
+		local cursor = ""
+		for _ = 1, 3 do
+			local url = string.format(
+				"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100%s",
+				PLAZA_PLACE_ID,
+				order,
+				cursor ~= "" and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+			)
+			local raw = HttpGetRaw(url)
+			if not raw then break end
+			local ok, dec = pcall(function() return HttpService:JSONDecode(raw) end)
+			if not ok or type(dec) ~= "table" or type(dec.data) ~= "table" then break end
+
+			for _, srv in ipairs(dec.data) do
+				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= game.JobId then
+					local playing = tonumber(srv.playing) or 0
+					local maxPlayers = tonumber(srv.maxPlayers) or 40
+					local free = maxPlayers - playing
+					if free >= reqFree and playing > 0 then
+						pool[#pool + 1] = { id = srv.id, free = free, playing = playing }
+					end
+				end
+			end
+
+			if #pool >= 10 then break end
+			if type(dec.nextPageCursor) == "string" and dec.nextPageCursor ~= "" then
+				cursor = dec.nextPageCursor
+			else
+				break
+			end
+		end
+		if #pool >= 6 then break end
+	end
+
+	if #pool > 0 then
+		return pool[math.random(math.min(#pool, 6))]
+	end
+	return nil
+end
+
+local function TeleportToSuitablePlaza(reason)
+	if Hopping or not Alive then return false end
+	Hopping = true
+	SetStatus(reason or "Поиск сервера Trading Plaza (4+ слотов)...")
+	QueueSellerOnTeleport()
+
+	local target = PickServerWithFreeSlots(SellerState.minFreeSlots)
+	local lp = LocalPlayer or Players.LocalPlayer
+	if target and lp then
+		SellerState.stats.relocated = (SellerState.stats.relocated or 0) + 1
+		PushLog("HOP", string.format("%s -> сервер (%d свободно)", tostring(reason or "Переход в Plaza"), target.free))
+		local okTp = pcall(function()
+			TeleportService:TeleportToPlaceInstance(PLAZA_PLACE_ID, target.id, lp)
+		end)
+		if not okTp then
+			pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
+		end
+	elseif lp then
+		PushLog("HOP", "Прямой телепорт в Trading Plaza")
+		pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
+	end
+
+	task.delay(7, function()
+		Hopping = false
+		pcall(RefreshUI)
+	end)
+	return true
+end
+
+local function EnsureInValidPlazaServer()
+	if Hopping or not Alive or SellerState.paused then return false end
+
+	-- 1. Если лаунчер перезашёл в основной мир PS99 — сразу прыгаем в Trading Plaza (4+ слотов)
+	if game.PlaceId ~= PLAZA_PLACE_ID then
+		if SellerState.autoJoinPlaza then
+			TeleportToSuitablePlaza("Основной мир PS99 -> автопереход в Trading Plaza")
+		else
+			SetStatus("В основном мире PS99 (автопереход выключен)")
+		end
+		return false
+	end
+
+	-- 2. Если в Plaza осталось меньше 2 свободных слотов — переезжаем на сервер с 4+ слотами
+	local freeNow = EstimateCurrentFreeSlots()
+	local minBeforeMove = tonumber(SellerState.relocateBelowSlots) or RELOCATE_BELOW_SLOTS
+	if freeNow < minBeforeMove then
+		TeleportToSuitablePlaza(string.format("Мало слотов (%d < %d) -> переезд", freeNow, minBeforeMove))
+		return false
+	end
+
+	return true
+end
+
+-- ============================================================================
+-- МОДУЛИ ИГРЫ И АВТОУСТАНОВКА СТЕНДА (BOOTH) ПРИ СТАРТЕ / РЕСТАРТЕ
+-- ============================================================================
+local Library = ReplicatedStorage and (ReplicatedStorage:FindFirstChild("Library") or ReplicatedStorage:WaitForChild("Library", 15))
+local ClientLib = Library and (Library:FindFirstChild("Client") or Library:WaitForChild("Client", 15))
+local Network = ReplicatedStorage and (ReplicatedStorage:FindFirstChild("Network") or ReplicatedStorage:WaitForChild("Network", 15))
+
+local function SafeRequire(mod)
+	if not mod or type(require) ~= "function" then return nil end
+	local ok, res = pcall(require, mod)
+	return ok and res or nil
+end
+
+local BoothCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("BoothCmds"))
+local RAPCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("RAPCmds"))
+local SaveMod = SafeRequire(ClientLib and ClientLib:FindFirstChild("Save"))
+
+local function FindRemoteByPatterns(patterns)
+	if not Network then return nil end
+	local best = nil
+	for _, inst in ipairs(Network:GetDescendants()) do
+		if inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent") then
+			local low = inst.Name:lower()
+			for _, pat in ipairs(patterns) do
+				if low:find(pat, 1, true) then
+					if not best then best = inst end
+					if low == pat:lower() then return inst end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local CreateBoothListingRemote = FindRemoteByPatterns({ "booths_createlisting", "booth_createlisting", "createlisting", "boothlist", "listbooth" })
+local RemoveBoothListingRemote = FindRemoteByPatterns({ "booths_removelisting", "booth_removelisting", "removelisting", "unlistdir", "unlist" })
+local ClaimBoothRemote = FindRemoteByPatterns({ "booths_claimbooth", "booth_claimbooth", "claimbooth", "booths: claim", "booth: claim" })
+local AcceptTradeRemote = FindRemoteByPatterns({ "trading: accept", "trading_accept", "accepttrade", "trade: accept" })
+local ConfirmTradeRemote = FindRemoteByPatterns({ "trading: confirm", "trading_confirm", "confirmtrade", "trade: confirm", "ready" })
+
+local function GetBoothsContainer()
+	local things = workspace:FindFirstChild("__THINGS")
+	local folder = things and things:FindFirstChild("Booths")
+	if folder then return folder end
+	for _, inst in ipairs(workspace:GetDescendants()) do
+		if inst:IsA("Folder") and inst.Name == "Booths" then
+			return inst
+		end
+	end
+	return nil
+end
+
+local function IsBoothOwnedBy(boothModel, userId)
+	if not boothModel or not userId then return false end
+	for _, attrName in ipairs({ "Owner", "OwnerId", "UserId", "PlayerId" }) do
+		local ok, val = pcall(function() return boothModel:GetAttribute(attrName) end)
+		if ok and val ~= nil and tonumber(val) == userId then
+			return true
+		end
+	end
+	local ownerVal = boothModel:FindFirstChild("Owner") or boothModel:FindFirstChild("OwnerId")
+	if ownerVal and ownerVal:IsA("ValueBase") then
+		if tonumber(ownerVal.Value) == userId or tostring(ownerVal.Value) == tostring(userId) then
+			return true
+		end
+	end
+	return false
+end
+
+local function IsBoothFree(boothModel)
+	if not boothModel then return false end
+	for _, attrName in ipairs({ "Owner", "OwnerId", "UserId", "PlayerId" }) do
+		local ok, val = pcall(function() return boothModel:GetAttribute(attrName) end)
+		if ok and val ~= nil and tostring(val) ~= "" and tonumber(val) ~= 0 then
+			return false
+		end
+	end
+	local ownerVal = boothModel:FindFirstChild("Owner") or boothModel:FindFirstChild("OwnerId")
+	if ownerVal and ownerVal:IsA("ValueBase") then
+		if ownerVal.Value ~= nil and tostring(ownerVal.Value) ~= "" and tonumber(ownerVal.Value) ~= 0 then
+			return false
+		end
+	end
+	return true
+end
+
+local function HasOwnBooth()
+	local lp = LocalPlayer or Players.LocalPlayer
+	if not lp then return false end
+
+	if BoothCmds then
+		for _, fnName in ipairs({ "GetOwnBooth", "GetPlayerBooth", "HasBooth", "IsBoothOwner" }) do
+			local fn = rawget(BoothCmds, fnName)
+			if type(fn) == "function" then
+				local ok, res = pcall(fn, BoothCmds, lp)
+				if not ok then ok, res = pcall(fn, lp) end
+				if not ok then ok, res = pcall(fn) end
+				if ok and res then return true end
+			end
+		end
+	end
+
+	local folder = GetBoothsContainer()
+	if folder then
+		for _, b in ipairs(folder:GetChildren()) do
+			if IsBoothOwnedBy(b, lp.UserId) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function EnsureBoothOpen()
+	if not SellerState.autoOpenBooth then return HasOwnBooth() end
+	if HasOwnBooth() then return true end
+	if (os.clock() - LastBoothTryAt) < 2.5 then return false end
+	LastBoothTryAt = os.clock()
+
+	local lp = LocalPlayer or Players.LocalPlayer
+	local char = lp and lp.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return false end
+
+	SetStatus("Автоустановка стенда...")
+
+	-- 1. Пробуем клиентский модуль BoothCmds
+	if BoothCmds then
+		for _, fnName in ipairs({ "ClaimBooth", "RentBooth", "OpenBooth", "ClaimNearestBooth" }) do
+			local fn = rawget(BoothCmds, fnName)
+			if type(fn) == "function" then
+				pcall(fn, BoothCmds)
+				pcall(fn)
+				task.wait(0.35)
+				if HasOwnBooth() then
+					PushLog("BOOTH", "Стенд автоматически занят через BoothCmds")
+					return true
+				end
+			end
+		end
+	end
+
+	-- 2. Ищем свободный стенд в __THINGS.Booths, подходим и занимаем через Remote / ProximityPrompt
+	local folder = GetBoothsContainer()
+	if folder then
+		for _, b in ipairs(folder:GetChildren()) do
+			if IsBoothFree(b) then
+				local okPivot, cf = pcall(function() return b:GetPivot() end)
+				if okPivot and typeof(cf) == "CFrame" then
+					local standPos = cf.Position + cf.LookVector * 4.5 + Vector3.new(0, 2.5, 0)
+					hrp.CFrame = CFrame.new(standPos, cf.Position)
+					task.wait(0.3)
+				end
+
+				local boothId = b:GetAttribute("BoothId") or b:GetAttribute("Id") or b:GetAttribute("Index") or tonumber(b.Name) or b.Name
+				if ClaimBoothRemote then
+					for _, arg in ipairs({ boothId, tonumber(boothId), b }) do
+						if arg ~= nil then
+							pcall(function()
+								if ClaimBoothRemote:IsA("RemoteFunction") then
+									ClaimBoothRemote:InvokeServer(arg)
+								elseif ClaimBoothRemote:IsA("RemoteEvent") then
+									ClaimBoothRemote:FireServer(arg)
+								end
+							end)
+							task.wait(0.25)
+							if HasOwnBooth() then
+								PushLog("BOOTH", "Стенд автоматически открыт (#" .. tostring(boothId) .. ")")
+								return true
+							end
+						end
+					end
+				end
+
+				-- Если на стенде есть ProximityPrompt — активируем его
+				if type(fireproximityprompt) == "function" then
+					for _, d in ipairs(b:GetDescendants()) do
+						if d:IsA("ProximityPrompt") and d.Enabled then
+							pcall(fireproximityprompt, d)
+							task.wait(0.35)
+							if HasOwnBooth() then
+								PushLog("BOOTH", "Стенд открыт через ProximityPrompt")
+								return true
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return HasOwnBooth()
+end
+
+-- ============================================================================
+-- МАРКЕТ, RAP И ПРОВЕРКА ТРЕЙДОВ ПО USERID
 -- ============================================================================
 local MarketSync = {
 	PriceUrl = "https://ps99rap.com/api/items",
@@ -569,7 +855,6 @@ function MarketSync:Refresh(force)
 	if MarketUI.Built and type(MarketUI.RefreshSearch) == "function" then
 		pcall(function() MarketUI:RefreshSearch() end)
 	end
-	SetStatus("Seller активен | Market: " .. tostring(#self.Items) .. " предметов")
 	return true
 end
 
@@ -591,221 +876,90 @@ function MarketSync:Search(query)
 	return out
 end
 
--- ============================================================================
--- МОДУЛИ ИГРЫ: ПОЧТА, СТЕНД (BOOTH) И ЛАВКА
--- ============================================================================
-local Library = ReplicatedStorage and (ReplicatedStorage:FindFirstChild("Library") or ReplicatedStorage:WaitForChild("Library", 15))
-local ClientLib = Library and (Library:FindFirstChild("Client") or Library:WaitForChild("Client", 15))
-local Network = ReplicatedStorage and (ReplicatedStorage:FindFirstChild("Network") or ReplicatedStorage:WaitForChild("Network", 15))
-
-local function SafeRequire(mod)
-	if not mod or type(require) ~= "function" then return nil end
-	local ok, res = pcall(require, mod)
-	return ok and res or nil
+local function IsTrustedTraderUserId(sender)
+	local uid = nil
+	if type(sender) == "number" then
+		uid = sender
+	elseif typeof(sender) == "Instance" and sender:IsA("Player") then
+		uid = sender.UserId
+	elseif type(sender) == "table" then
+		local pl = rawget(sender, "Player") or rawget(sender, "Sender") or rawget(sender, "User")
+		if typeof(pl) == "Instance" and pl:IsA("Player") then
+			uid = pl.UserId
+		else
+			uid = tonumber(rawget(sender, "UserId") or rawget(sender, "userId") or rawget(sender, "PlayerId"))
+		end
+	end
+	if not uid then return false end
+	return SellerState.trustedUserIds[tostring(uid)] == true
 end
 
-local BoothCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("BoothCmds"))
-local RAPCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("RAPCmds"))
-local SaveMod = SafeRequire(ClientLib and ClientLib:FindFirstChild("Save"))
-local MailboxCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("MailboxCmds"))
+local function HandleIncomingTrade(sender)
+	if not Alive or SellerState.paused then return end
+	if not IsTrustedTraderUserId(sender) then
+		slog("Отклонён/проигнорирован трейд от чужого UserId:", tostring(sender))
+		return
+	end
+	SellerState.stats.tradedIn = (SellerState.stats.tradedIn or 0) + 1
+	PushLog("TRADE", "Принят трейд от доверенного UserId: " .. tostring(sender))
 
-local function FindRemoteByPatterns(patterns)
-	if not Network then return nil end
-	local best = nil
+	task.delay(1.2, function()
+		if not Alive or not SaveMod or type(SaveMod.Get) ~= "function" then return end
+		local ok, saveData = pcall(SaveMod.Get)
+		local inv = ok and type(saveData) == "table" and saveData.Inventory or nil
+		if type(inv) == "table" then
+			local added = false
+			for rawCat, itemsByUid in pairs(inv) do
+				local cat = NormalizeCategory(rawCat)
+				if type(itemsByUid) == "table" then
+					for _, itemData in pairs(itemsByUid) do
+						if type(itemData) == "table" and (itemData.id or itemData.Name) then
+							if AllowItemForSale(tostring(itemData.id or itemData.Name), cat, true) then
+								added = true
+							end
+						end
+					end
+				end
+			end
+			if added then
+				SaveSellerNow()
+				pcall(RebuildSellList)
+			end
+		end
+	end)
+
+	pcall(function()
+		if AcceptTradeRemote then
+			if AcceptTradeRemote:IsA("RemoteFunction") then AcceptTradeRemote:InvokeServer(sender)
+			elseif AcceptTradeRemote:IsA("RemoteEvent") then AcceptTradeRemote:FireServer(sender) end
+		end
+		task.wait(0.4)
+		if ConfirmTradeRemote then
+			if ConfirmTradeRemote:IsA("RemoteFunction") then ConfirmTradeRemote:InvokeServer(sender)
+			elseif ConfirmTradeRemote:IsA("RemoteEvent") then ConfirmTradeRemote:FireServer(sender) end
+		end
+	end)
+end
+
+if Network then
 	for _, inst in ipairs(Network:GetDescendants()) do
-		if inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent") then
-			local low = inst.Name:lower()
-			for _, pat in ipairs(patterns) do
-				if low:find(pat, 1, true) then
-					if not best then best = inst end
-					if low == pat:lower() then return inst end
-				end
-			end
+		if inst:IsA("RemoteEvent") and inst.Name:lower():find("trade") and inst.Name:lower():find("request") then
+			Track(inst.OnClientEvent:Connect(function(sender)
+				HandleIncomingTrade(sender)
+			end))
 		end
-	end
-	return best
-end
-
-local ClaimAllMailRemote = FindRemoteByPatterns({ "mailbox: claim all", "mailbox_claimall", "claim all", "claimall" })
-local ClaimSingleMailRemote = FindRemoteByPatterns({ "mailbox: claim", "mailbox_claim", "claimmail" })
-local CreateBoothListingRemote = FindRemoteByPatterns({ "booths_createlisting", "booth_createlisting", "createlisting", "boothlist", "listbooth" })
-local RemoveBoothListingRemote = FindRemoteByPatterns({ "booths_removelisting", "booth_removelisting", "removelisting", "unlistdir", "unlist" })
-local ClaimBoothRemote = FindRemoteByPatterns({ "booths_claimbooth", "booth_claimbooth", "claimbooth", "openbooth" })
-
-slog("Remotes -> MailAll:", ClaimAllMailRemote and ClaimAllMailRemote.Name or "NONE",
-	"| BoothAdd:", CreateBoothListingRemote and CreateBoothListingRemote.Name or "NONE",
-	"| BoothDel:", RemoveBoothListingRemote and RemoveBoothListingRemote.Name or "NONE",
-	"| BoothClaim:", ClaimBoothRemote and ClaimBoothRemote.Name or "NONE")
-
--- Проверка и автооткрытие стенда при старте / рестарте
-local function HasOwnBooth()
-	local lp = LocalPlayer or Players.LocalPlayer
-	if not lp then return false end
-	if BoothCmds then
-		for _, fnName in ipairs({ "GetOwnBooth", "GetPlayerBooth", "HasBooth" }) do
-			local fn = rawget(BoothCmds, fnName)
-			if type(fn) == "function" then
-				local ok, res = pcall(fn, BoothCmds, lp)
-				if not ok then ok, res = pcall(fn, lp) end
-				if ok and res then return true end
-			end
-		end
-	end
-	local things = workspace:FindFirstChild("__THINGS")
-	local folder = things and things:FindFirstChild("Booths")
-	if folder then
-		for _, b in ipairs(folder:GetChildren()) do
-			local okAttr, owner = pcall(function() return b:GetAttribute("Owner") end)
-			if okAttr and tonumber(owner) == lp.UserId then
-				return true
-			end
-		end
-	end
-	return false
-end
-
-local function EnsureBoothOpen()
-	if HasOwnBooth() then return true end
-	local lp = LocalPlayer or Players.LocalPlayer
-	local char = lp and lp.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	if not hrp then return false end
-
-	-- Пробуем вызвать метод модуля BoothCmds, если он есть
-	if BoothCmds then
-		for _, fnName in ipairs({ "ClaimBooth", "RentBooth", "OpenBooth" }) do
-			local fn = rawget(BoothCmds, fnName)
-			if type(fn) == "function" then
-				pcall(fn, BoothCmds)
-				pcall(fn)
-				task.wait(0.35)
-				if HasOwnBooth() then return true end
-			end
-		end
-	end
-
-	-- Подходим к свободному стенду в __THINGS.Booths и вызываем remote аренды/открытия
-	local things = workspace:FindFirstChild("__THINGS")
-	local folder = things and things:FindFirstChild("Booths")
-	if folder then
-		for _, b in ipairs(folder:GetChildren()) do
-			local okAttr, owner = pcall(function() return b:GetAttribute("Owner") end)
-			if okAttr and (owner == nil or owner == 0 or tostring(owner) == "") then
-				local okPivot, cf = pcall(function() return b:GetPivot() end)
-				if okPivot and typeof(cf) == "CFrame" then
-					local pos = cf.Position + cf.LookVector * 4 + Vector3.new(0, 2.5, 0)
-					hrp.CFrame = CFrame.new(pos, cf.Position)
-					task.wait(0.25)
-				end
-				if ClaimBoothRemote then
-					local boothId = b:GetAttribute("BoothId") or b:GetAttribute("Id") or b.Name
-					pcall(function()
-						if ClaimBoothRemote:IsA("RemoteFunction") then
-							ClaimBoothRemote:InvokeServer(boothId)
-						elseif ClaimBoothRemote:IsA("RemoteEvent") then
-							ClaimBoothRemote:FireServer(boothId)
-						end
-					end)
-				end
-				task.wait(0.45)
-				if HasOwnBooth() then
-					PushLog("BOOTH", "Стенд открыт автоматически")
-					return true
-				end
-			end
-		end
-	end
-	return HasOwnBooth()
-end
-
--- Проверка наличия почты и приём предметов в белый список
-local function HasUnreadMail()
-	if MailboxCmds and type(MailboxCmds.Get) == "function" then
-		local ok, mailData = pcall(MailboxCmds.Get)
-		if ok and type(mailData) == "table" then
-			local inbox = mailData.Inbox or mailData.inbox or mailData
-			if type(inbox) == "table" then
-				for k, v in pairs(inbox) do
-					if k ~= "Claimed" and type(v) == "table" then
-						return true
-					end
-				end
-				return false
-			end
-		end
-	end
-	return true
-end
-
-local function ParseMailEntriesForAllowlist()
-	if not MailboxCmds or type(MailboxCmds.Get) ~= "function" then return end
-	local ok, mailData = pcall(MailboxCmds.Get)
-	if not ok or type(mailData) ~= "table" then return end
-	local inbox = mailData.Inbox or mailData.inbox or mailData
-	if type(inbox) ~= "table" then return end
-
-	local addedAny = false
-	for _, msg in pairs(inbox) do
-		if type(msg) == "table" then
-			local items = msg.Items or msg.items or { msg.Item or msg.item }
-			for _, it in pairs(items) do
-				if type(it) == "table" then
-					local data = it._data or it.ItemData or it
-					local rawCat = (type(it.Class) == "table" and (it.Class.Name or it.Class._id)) or it.Class or it.Category or data.Category
-					local itemName = tostring((type(data) == "table" and (data.id or data.Name)) or it.id or it.Name or "")
-					if itemName ~= "" then
-						if AllowItemForSale(itemName, rawCat, true) then
-							addedAny = true
-						end
-					end
-				end
-			end
-		end
-	end
-	if addedAny then
-		SaveSellerNow()
-		pcall(RebuildSellList)
 	end
 end
 
-local function CheckAndClaimMailbox()
-	if not SellerState.autoMailClaim or SellerState.paused then return false end
-	if not HasUnreadMail() then return false end
-
-	ParseMailEntriesForAllowlist()
-
-	local claimedOk = false
-	if ClaimAllMailRemote then
-		local ok = pcall(function()
-			if ClaimAllMailRemote:IsA("RemoteFunction") then
-				ClaimAllMailRemote:InvokeServer()
-			elseif ClaimAllMailRemote:IsA("RemoteEvent") then
-				ClaimAllMailRemote:FireServer()
-			end
-		end)
-		claimedOk = ok
-	elseif ClaimSingleMailRemote and MailboxCmds and type(MailboxCmds.Get) == "function" then
-		local okM, mailData = pcall(MailboxCmds.Get)
-		local inbox = okM and type(mailData) == "table" and (mailData.Inbox or mailData.inbox) or nil
-		if type(inbox) == "table" then
-			for msgId in pairs(inbox) do
-				pcall(function()
-					if ClaimSingleMailRemote:IsA("RemoteFunction") then
-						ClaimSingleMailRemote:InvokeServer({ msgId })
-					elseif ClaimSingleMailRemote:IsA("RemoteEvent") then
-						ClaimSingleMailRemote:FireServer({ msgId })
-					end
-				end)
-				claimedOk = true
-				task.wait(0.2)
-			end
-		end
-	end
-
-	if claimedOk then
-		SellerState.stats.claimed = (SellerState.stats.claimed or 0) + 1
-	end
-	return claimedOk
+-- ============================================================================
+-- ПРАВИЛА ЦЕН ДЛЯ КАТЕГОРИЙ, ПОДРАЗДЕЛОВ PET И ВЫБРАННЫХ ПРЕДМЕТОВ
+-- ============================================================================
+local function GetPetSubruleName(itemName, itemData)
+	local low = (tostring(itemName or "") .. " " .. tostring((type(itemData) == "table" and (itemData.id or itemData.Name)) or "")):lower()
+	if low:find("gargantuan", 1, true) then return "All Gargantuans" end
+	if low:find("titanic", 1, true) then return "All Titanics" end
+	if low:find("huge", 1, true) then return "All Huges" end
+	return nil
 end
 
 local function GetLiveRap(itemName, category, itemData)
@@ -817,62 +971,58 @@ local function GetLiveRap(itemName, category, itemData)
 				_data = type(itemData) == "table" and itemData or {},
 			})
 		end)
-		if ok and type(val) == "number" and val > 0 then
-			return val
-		end
+		if ok and type(val) == "number" and val > 0 then return val end
 	end
 	local cached = MarketSync.ByName[NormalizeName(itemName)]
-	if cached and tonumber(cached.rap) and tonumber(cached.rap) > 0 then
-		return tonumber(cached.rap)
-	end
+	if cached and tonumber(cached.rap) and tonumber(cached.rap) > 0 then return tonumber(cached.rap) end
 	return 0
 end
 
--- Выставляем ТОЛЬКО те предметы, которые явно есть в SellerState.items
--- (прилетевшие по почте или выбранные вручную) и разрешены в своей категории
-local function ResolveSellRule(itemName, rawCategory)
+local function ResolveSellRule(itemName, rawCategory, itemData)
 	local cat = NormalizeCategory(rawCategory)
 	local catCfg = SellerState.categories[cat]
-	if catCfg and catCfg.enabled == false then
-		return nil, cat
-	end
+	if catCfg and catCfg.enabled == false then return nil, cat end
 
 	local key = NormalizeName(itemName)
 	local itemCfg = SellerState.items[key]
-	if not itemCfg or itemCfg.enabled == false then
-		return nil, cat
+
+	if itemCfg then
+		if itemCfg.enabled == false then return nil, cat end
+		local manualStr = (itemCfg.manualPrice ~= "" and itemCfg.manualPrice) or (catCfg and catCfg.manualPrice) or ""
+		local pctStr = (itemCfg.rapPercent ~= "" and itemCfg.rapPercent) or (catCfg and catCfg.rapPercent) or "105%"
+		return {
+			category = cat,
+			manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
+			rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
+		}, cat
 	end
 
-	local manualStr = (itemCfg.manualPrice ~= "" and itemCfg.manualPrice)
-		or (catCfg and catCfg.manualPrice ~= "" and catCfg.manualPrice)
-		or ""
-	local pctStr = (itemCfg.rapPercent ~= "" and itemCfg.rapPercent)
-		or (catCfg and catCfg.rapPercent ~= "" and catCfg.rapPercent)
-		or "105%"
+	if cat == "Pet" and catCfg and catCfg.autoSubrules == true then
+		local subName = GetPetSubruleName(itemName, itemData)
+		if subName and SellerState.petSubrules[subName] and SellerState.petSubrules[subName].enabled == true then
+			local subCfg = SellerState.petSubrules[subName]
+			local manualStr = (subCfg.manualPrice ~= "" and subCfg.manualPrice) or (catCfg.manualPrice) or ""
+			local pctStr = (subCfg.rapPercent ~= "" and subCfg.rapPercent) or (catCfg.rapPercent) or "105%"
+			return {
+				category = cat,
+				manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
+				rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
+			}, cat
+		end
+	end
 
-	local manualNum = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil
-	local pctNum = select(1, ParseRapPercent(pctStr)) or 105
-
-	return {
-		category = cat,
-		manualPrice = manualNum,
-		rapPercent = pctNum,
-	}, cat
+	return nil, cat
 end
 
 local function ComputeListingPrice(itemName, category, itemData)
-	local rule, cat = ResolveSellRule(itemName, category)
+	local rule, cat = ResolveSellRule(itemName, category, itemData)
 	if not rule then return nil, 0, cat end
-
 	local rap = GetLiveRap(itemName, cat, itemData)
 	if rule.manualPrice and rule.manualPrice > 0 then
 		return rule.manualPrice, rap, cat
 	end
-	if rap <= 0 then
-		return nil, 0, cat
-	end
-	local calc = math.max(1, math.floor(rap * (rule.rapPercent / 100)))
-	return calc, rap, cat
+	if rap <= 0 then return nil, 0, cat end
+	return math.max(1, math.floor(rap * (rule.rapPercent / 100))), rap, cat
 end
 
 local activeStacks = {}
@@ -880,12 +1030,8 @@ local activeStacks = {}
 local function InvokeRemoveListing(uid)
 	if not uid or not RemoveBoothListingRemote then return false end
 	local ok, res = pcall(function()
-		if RemoveBoothListingRemote:IsA("RemoteFunction") then
-			return RemoveBoothListingRemote:InvokeServer(uid)
-		elseif RemoveBoothListingRemote:IsA("RemoteEvent") then
-			RemoveBoothListingRemote:FireServer(uid)
-			return true
-		end
+		if RemoveBoothListingRemote:IsA("RemoteFunction") then return RemoveBoothListingRemote:InvokeServer(uid)
+		elseif RemoveBoothListingRemote:IsA("RemoteEvent") then RemoveBoothListingRemote:FireServer(uid); return true end
 	end)
 	return ok and (res ~= false)
 end
@@ -893,16 +1039,10 @@ end
 local function InvokeCreateListing(uid, price, amount)
 	if not uid or not price or price <= 0 or not CreateBoothListingRemote then return nil end
 	local ok, res = pcall(function()
-		if CreateBoothListingRemote:IsA("RemoteFunction") then
-			return CreateBoothListingRemote:InvokeServer(uid, price, amount)
-		elseif CreateBoothListingRemote:IsA("RemoteEvent") then
-			CreateBoothListingRemote:FireServer(uid, price, amount)
-			return true
-		end
+		if CreateBoothListingRemote:IsA("RemoteFunction") then return CreateBoothListingRemote:InvokeServer(uid, price, amount)
+		elseif CreateBoothListingRemote:IsA("RemoteEvent") then CreateBoothListingRemote:FireServer(uid, price, amount); return true end
 	end)
-	if ok and res ~= false then
-		return res
-	end
+	if ok and res ~= false then return res end
 	return nil
 end
 
@@ -910,10 +1050,7 @@ local function IsNonStackableItem(category, itemData)
 	local cat = NormalizeCategory(category)
 	if cat == "Pet" then return true end
 	local idStr = tostring((type(itemData) == "table" and (itemData.id or itemData.Name)) or ""):lower()
-	if idStr:find("huge", 1, true) or idStr:find("titanic", 1, true) or idStr:find("gargantuan", 1, true) then
-		return true
-	end
-	return false
+	return idStr:find("huge", 1, true) or idStr:find("titanic", 1, true) or idStr:find("gargantuan", 1, true)
 end
 
 local function CollectInventoryStacks()
@@ -932,31 +1069,19 @@ local function CollectInventoryStacks()
 					if name ~= "" then
 						local uidStr = tostring(uid)
 						local amt = math.max(1, math.floor(tonumber(itemData._am or itemData.Amount) or 1))
-						local nonStack = IsNonStackableItem(cat, itemData)
-
-						if nonStack then
+						if IsNonStackableItem(cat, itemData) then
 							local sKey = cat .. "::uid::" .. uidStr
 							stacks[sKey] = {
-								key = sKey,
-								name = name,
-								category = cat,
-								totalAmount = 1,
-								firstUid = uid,
-								sampleData = itemData,
-								allowRelist = false,
+								key = sKey, name = name, category = cat, totalAmount = 1,
+								firstUid = uid, sampleData = itemData, allowRelist = false,
 							}
 						else
 							local sKey = cat .. "::stack::" .. NormalizeName(name)
 							local entry = stacks[sKey]
 							if not entry then
 								entry = {
-									key = sKey,
-									name = name,
-									category = cat,
-									totalAmount = 0,
-									firstUid = uid,
-									sampleData = itemData,
-									allowRelist = true,
+									key = sKey, name = name, category = cat, totalAmount = 0,
+									firstUid = uid, sampleData = itemData, allowRelist = true,
 								}
 								stacks[sKey] = entry
 							end
@@ -971,16 +1096,21 @@ local function CollectInventoryStacks()
 end
 
 local function ProcessSellingCycle()
-	if Busy or not Alive or Hopping or SellerState.paused or not SellerState.autoList then return end
-	if game.PlaceId ~= PLAZA_PLACE_ID then
-		SetStatus("Не в Trading Plaza (нажми «Пустой сервер Plaza»)")
+	if Busy or not Alive or Hopping or SellerState.paused then return end
+
+	if not EnsureInValidPlazaServer() then
 		return
 	end
 
+	SyncSellerBridge()
+
 	Busy = true
 	pcall(function()
-		CheckAndClaimMailbox()
-		EnsureBoothOpen()
+		local boothReady = EnsureBoothOpen()
+		if not boothReady then
+			SetStatus("Ожидание открытия стенда...")
+			return
+		end
 
 		local stacks = CollectInventoryStacks()
 		local handledAny = false
@@ -998,48 +1128,32 @@ local function ProcessSellingCycle()
 					task.wait(0.35)
 					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
 					if created then
-						activeStacks[sKey] = {
-							uid = st.firstUid,
-							amount = targetAmt,
-							price = sellPrice,
-							name = st.name,
-							cat = cat,
-						}
+						activeStacks[sKey] = { uid = st.firstUid, amount = targetAmt, price = sellPrice, name = st.name, cat = cat }
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
-						PushLog("RELIST", string.format("%s: %d -> %d шт по %s (RAP %s)",
-							st.name, prev.amount, targetAmt, Suffix(sellPrice), Suffix(rap)))
+						PushLog("RELIST", string.format("%s: %d -> %d шт по %s (RAP %s)", st.name, prev.amount, targetAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
 					end
 				elseif not prev then
 					handledAny = true
 					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
 					if created then
-						activeStacks[sKey] = {
-							uid = st.firstUid,
-							amount = targetAmt,
-							price = sellPrice,
-							name = st.name,
-							cat = cat,
-						}
+						activeStacks[sKey] = { uid = st.firstUid, amount = targetAmt, price = sellPrice, name = st.name, cat = cat }
 						SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
-						PushLog("LIST", string.format("%s x%d за %s (RAP %s)",
-							st.name, targetAmt, Suffix(sellPrice), Suffix(rap)))
+						PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, targetAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
 					end
 				end
 			end
 		end
 
-		if handledAny then
-			SaveSellerNow()
-		end
-		SetStatus("Seller активен (только почта и выбранные)")
+		if handledAny then SaveSellerNow() end
+		SetStatus(string.format("Seller активен | Стенд открыт | Свободно слотов: %d", EstimateCurrentFreeSlots()))
 	end)
 	Busy = false
 end
 
 -- ============================================================================
--- ИНТЕРФЕЙС (ГЛАВНАЯ / КАТЕГОРИИ / МАРКЕТ И СПИСОК / ЛОГ)
+-- ИНТЕРФЕЙС (ГЛАВНАЯ / КАТЕГОРИИ И PET / МАРКЕТ / ТРЕЙДЫ / ЛОГ)
 -- ============================================================================
 local function GetSafeGuiParent()
 	if type(gethui) == "function" then
@@ -1051,15 +1165,9 @@ local function GetSafeGuiParent()
 end
 
 local Theme = {
-	bg = Color3.fromRGB(10, 12, 15),
-	card = Color3.fromRGB(18, 21, 26),
-	card2 = Color3.fromRGB(26, 30, 37),
-	stroke = Color3.fromRGB(32, 37, 45),
-	accent = Color3.fromRGB(46, 204, 113),
-	blue = Color3.fromRGB(86, 140, 214),
-	orange = Color3.fromRGB(230, 145, 56),
-	red = Color3.fromRGB(224, 84, 94),
-	muted = Color3.fromRGB(130, 140, 154),
+	bg = Color3.fromRGB(10, 12, 15), card = Color3.fromRGB(18, 21, 26), card2 = Color3.fromRGB(26, 30, 37),
+	stroke = Color3.fromRGB(32, 37, 45), accent = Color3.fromRGB(46, 204, 113), blue = Color3.fromRGB(86, 140, 214),
+	orange = Color3.fromRGB(230, 145, 56), red = Color3.fromRGB(224, 84, 94), muted = Color3.fromRGB(130, 140, 154),
 	txt = Color3.fromRGB(244, 248, 255),
 }
 
@@ -1069,43 +1177,32 @@ local function New(cls, props, parent)
 	if parent then o.Parent = parent end
 	return o
 end
-
 local function Round(o, r) return New("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o) end
 local function Stroke(o, c) return New("UIStroke", { Color = c or Theme.stroke, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o) end
 local function Pad(o, l, t, r, b)
-	return New("UIPadding", {
-		PaddingLeft = UDim.new(0, l), PaddingTop = UDim.new(0, t),
-		PaddingRight = UDim.new(0, r or l), PaddingBottom = UDim.new(0, b or t)
-	}, o)
+	return New("UIPadding", { PaddingLeft = UDim.new(0, l), PaddingTop = UDim.new(0, t), PaddingRight = UDim.new(0, r or l), PaddingBottom = UDim.new(0, b or t) }, o)
 end
-
 local function Lbl(parent, text, size, props, muted)
 	local l = New("TextLabel", {
-		BackgroundTransparency = 1, Text = text, TextSize = size or 13,
-		Font = Enum.Font.GothamBold, TextColor3 = muted and Theme.muted or Theme.txt,
-		TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.new(1, 0, 0, (size or 13) + 8)
+		BackgroundTransparency = 1, Text = text, TextSize = size or 13, Font = Enum.Font.GothamBold,
+		TextColor3 = muted and Theme.muted or Theme.txt, TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.new(1, 0, 0, (size or 13) + 8)
 	}, parent)
 	if props then for k, v in pairs(props) do l[k] = v end end
 	return l
 end
-
 local function Box(parent, text, props)
 	local b = New("TextBox", {
-		BackgroundColor3 = Theme.bg, BorderSizePixel = 0, Text = text or "",
-		TextSize = 12, Font = Enum.Font.GothamBold, TextColor3 = Theme.txt,
-		ClearTextOnFocus = false, Size = UDim2.fromOffset(70, 24)
+		BackgroundColor3 = Theme.bg, BorderSizePixel = 0, Text = text or "", TextSize = 12,
+		Font = Enum.Font.GothamBold, TextColor3 = Theme.txt, ClearTextOnFocus = false, Size = UDim2.fromOffset(70, 24)
 	}, parent)
-	Round(b, 6)
-	Stroke(b)
+	Round(b, 6); Stroke(b)
 	if props then for k, v in pairs(props) do b[k] = v end end
 	return b
 end
-
 local function Btn(parent, text, props, onClick)
 	local b = New("TextButton", {
 		AutoButtonColor = false, BackgroundColor3 = Theme.card2, BorderSizePixel = 0,
-		Text = text, TextSize = 12, Font = Enum.Font.GothamBold, TextColor3 = Theme.txt,
-		Size = UDim2.fromOffset(90, 26)
+		Text = text, TextSize = 12, Font = Enum.Font.GothamBold, TextColor3 = Theme.txt, Size = UDim2.fromOffset(90, 26)
 	}, parent)
 	Round(b, 7)
 	if props then for k, v in pairs(props) do b[k] = v end end
@@ -1123,27 +1220,20 @@ local function BuildUI()
 	GuiRoot = gui
 
 	local win = New("Frame", {
-		Size = UDim2.fromOffset(760, 540), Position = UDim2.fromOffset(60, 70),
+		Size = UDim2.fromOffset(780, 560), Position = UDim2.fromOffset(50, 60),
 		BackgroundColor3 = Theme.bg, BorderSizePixel = 0, Active = true, ClipsDescendants = true
 	}, gui)
-	Round(win, 14)
-	Stroke(win, Color3.fromRGB(70, 92, 120))
+	Round(win, 14); Stroke(win, Color3.fromRGB(70, 92, 120))
 
 	local top = New("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundColor3 = Theme.bg, BorderSizePixel = 0, Active = true }, win)
-	Lbl(top, "PS99 BOOTH SELLER  |  " .. SCRIPT_VERSION, 14, { Position = UDim2.fromOffset(16, 6), Size = UDim2.fromOffset(420, 20) })
-	local stLbl = Lbl(top, StatusLine, 11, { Position = UDim2.fromOffset(16, 26), Size = UDim2.fromOffset(520, 18) }, true)
-
-	Btn(top, "X", {
-		Size = UDim2.fromOffset(28, 24), AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -14, 0.5, 0), BackgroundColor3 = Theme.red
-	}, StopScript)
+	Lbl(top, "PS99 BOOTH SELLER  |  " .. SCRIPT_VERSION, 14, { Position = UDim2.fromOffset(16, 6), Size = UDim2.fromOffset(440, 20) })
+	local stLbl = Lbl(top, StatusLine, 11, { Position = UDim2.fromOffset(16, 26), Size = UDim2.fromOffset(560, 18) }, true)
+	Btn(top, "X", { Size = UDim2.fromOffset(28, 24), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), BackgroundColor3 = Theme.red }, StopScript)
 
 	local dragging, dragStart, startPos = false, Vector2.zero, win.Position
 	Track(top.InputBegan:Connect(function(inp)
 		if inp.UserInputType == Enum.UserInputType.MouseButton1 then
-			dragging = true
-			dragStart = Vector2.new(inp.Position.X, inp.Position.Y)
-			startPos = win.Position
+			dragging = true; dragStart = Vector2.new(inp.Position.X, inp.Position.Y); startPos = win.Position
 		end
 	end))
 	Track(UserInputService.InputChanged:Connect(function(inp)
@@ -1163,8 +1253,7 @@ local function BuildUI()
 	local pages = {}
 	local function MakePage(id)
 		local p = New("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, body)
-		pages[id] = p
-		return p
+		pages[id] = p; return p
 	end
 	local function ShowPage(id)
 		for k, p in pairs(pages) do p.Visible = (k == id) end
@@ -1173,27 +1262,29 @@ local function BuildUI()
 	local pHome = MakePage("Home")
 	local pCats = MakePage("Cats")
 	local pMarket = MakePage("Market")
+	local pTrade = MakePage("Trade")
 	local pLog = MakePage("Log")
 
-	for _, tInfo in ipairs({ { "Главная", "Home" }, { "Категории", "Cats" }, { "Маркет и список", "Market" }, { "Лог", "Log" } }) do
-		Btn(tabBar, tInfo[1], { Size = UDim2.fromOffset(130, 30) }, function() ShowPage(tInfo[2]) end)
+	for _, t in ipairs({
+		{ "Главная", "Home" }, { "Категории и Pet", "Cats" },
+		{ "Маркет и список", "Market" }, { "Трейды (UserId)", "Trade" }, { "Лог", "Log" }
+	}) do
+		Btn(tabBar, t[1], { Size = UDim2.fromOffset(135, 30) }, function() ShowPage(t[2]) end)
 	end
 
-	-- ВКЛАДКА 1: ГЛАВНАЯ
-	local homeCard = New("Frame", { Size = UDim2.new(1, 0, 0, 220), BackgroundColor3 = Theme.card, BorderSizePixel = 0 }, pHome)
-	Round(homeCard, 10)
-	Stroke(homeCard)
-	Pad(homeCard, 12, 12, 12, 12)
+	-- ГЛАВНАЯ
+	local homeCard = New("Frame", { Size = UDim2.new(1, 0, 0, 230), BackgroundColor3 = Theme.card, BorderSizePixel = 0 }, pHome)
+	Round(homeCard, 10); Stroke(homeCard); Pad(homeCard, 12, 12, 12, 12)
 	New("UIListLayout", { Padding = UDim.new(0, 10) }, homeCard)
 
 	local statLbl = Lbl(homeCard, "", 13, { Size = UDim2.new(1, 0, 0, 24) })
-	local srvLbl = Lbl(homeCard, "", 12, { Size = UDim2.new(1, 0, 0, 20) }, true)
+	local slotLbl = Lbl(homeCard, "", 12, { Size = UDim2.new(1, 0, 0, 20) }, true)
 
 	local actRow = New("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 }, homeCard)
 	New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8) }, actRow)
 
 	Btn(actRow, SellerState.paused and "▶ Возобновить" or "⏸ Пауза", {
-		Size = UDim2.fromOffset(150, 28), BackgroundColor3 = SellerState.paused and Theme.accent or Theme.red
+		Size = UDim2.fromOffset(145, 28), BackgroundColor3 = SellerState.paused and Theme.accent or Theme.red
 	}, function(b)
 		SellerState.paused = not SellerState.paused
 		SaveSellerNow()
@@ -1201,61 +1292,79 @@ local function BuildUI()
 		b.BackgroundColor3 = SellerState.paused and Theme.accent or Theme.red
 	end)
 
-	Btn(actRow, "🪧 Открыть стенд", { Size = UDim2.fromOffset(140, 28), BackgroundColor3 = Theme.blue }, function()
+	Btn(actRow, "🪧 Открыть стенд", { Size = UDim2.fromOffset(145, 28), BackgroundColor3 = Theme.blue }, function()
 		task.spawn(EnsureBoothOpen)
 	end)
 
-	Btn(actRow, "↻ Проверить почту/лоты", { Size = UDim2.fromOffset(180, 28), BackgroundColor3 = Theme.accent }, function()
+	Btn(actRow, "↻ Выставить сейчас", { Size = UDim2.fromOffset(160, 28), BackgroundColor3 = Theme.accent }, function()
 		task.spawn(ProcessSellingCycle)
 	end)
 
-	local testRow = New("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1 }, homeCard)
-	Btn(testRow, "🛡 Пустой сервер Plaza (тест без риска)", {
-		Size = UDim2.fromOffset(310, 32), BackgroundColor3 = Theme.orange
-	}, function()
-		task.spawn(JoinEmptyPlazaServer)
+	Btn(actRow, "📡 В Plaza (4+ слота)", { Size = UDim2.fromOffset(165, 28), BackgroundColor3 = Theme.orange }, function()
+		task.spawn(function() TeleportToSuitablePlaza("Ручной переход в Plaza (4+ слотов)") end)
 	end)
 
-	-- ВКЛАДКА 2: КАТЕГОРИИ (10 категорий как в sniper + выбор предметов внутри категории)
+	local autoRow = New("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 }, homeCard)
+	New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8) }, autoRow)
+
+	Btn(autoRow, "Авто-Plaza: " .. (SellerState.autoJoinPlaza and "ON" or "OFF"), {
+		Size = UDim2.fromOffset(165, 28), BackgroundColor3 = SellerState.autoJoinPlaza and Theme.accent or Theme.card2
+	}, function(b)
+		SellerState.autoJoinPlaza = not SellerState.autoJoinPlaza
+		b.Text = "Авто-Plaza: " .. (SellerState.autoJoinPlaza and "ON" or "OFF")
+		b.BackgroundColor3 = SellerState.autoJoinPlaza and Theme.accent or Theme.card2
+		SaveSellerNow()
+	end)
+
+	Btn(autoRow, "Авто-стенд: " .. (SellerState.autoOpenBooth and "ON" or "OFF"), {
+		Size = UDim2.fromOffset(165, 28), BackgroundColor3 = SellerState.autoOpenBooth and Theme.accent or Theme.card2
+	}, function(b)
+		SellerState.autoOpenBooth = not SellerState.autoOpenBooth
+		b.Text = "Авто-стенд: " .. (SellerState.autoOpenBooth and "ON" or "OFF")
+		b.BackgroundColor3 = SellerState.autoOpenBooth and Theme.accent or Theme.card2
+		SaveSellerNow()
+	end)
+
+	-- КАТЕГОРИИ И ПОДРАЗДЕЛЫ PET
 	local catScroll = New("ScrollingFrame", {
 		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScrollBarThickness = 5,
 		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
 	}, pCats)
 	New("UIListLayout", { Padding = UDim.new(0, 5) }, catScroll)
 
+	Lbl(catScroll, "КАТЕГОРИИ (10 штук, как в sniper) — для Pet можно включить подразделы Huges / Titanics / Gargantuans", 11, { Size = UDim2.new(1, -6, 0, 20) }, true)
+
 	for _, cat in ipairs(ALL_CATEGORIES) do
 		local cState = SellerState.categories[cat]
 		local row = New("Frame", { Size = UDim2.new(1, -6, 0, 32), BackgroundColor3 = Theme.card, BorderSizePixel = 0 }, catScroll)
 		Round(row, 7)
+		Lbl(row, cat, 13, { Position = UDim2.fromOffset(10, 0), Size = UDim2.fromOffset(95, 32) })
 
-		Lbl(row, cat, 13, { Position = UDim2.fromOffset(10, 0), Size = UDim2.fromOffset(115, 32) })
+		local mpBox = Box(row, cState.manualPrice, { Size = UDim2.fromOffset(82, 24), Position = UDim2.fromOffset(108, 4), PlaceholderText = "Прайс кат." })
+		local pctBox = Box(row, cState.rapPercent, { Size = UDim2.fromOffset(68, 24), Position = UDim2.fromOffset(196, 4), PlaceholderText = "% RAP" })
 
-		local mpBox = Box(row, cState.manualPrice, {
-			Size = UDim2.fromOffset(88, 24), Position = UDim2.fromOffset(130, 4),
-			PlaceholderText = "Прайс кат."
-		})
-		local pctBox = Box(row, cState.rapPercent, {
-			Size = UDim2.fromOffset(72, 24), Position = UDim2.fromOffset(224, 4),
-			PlaceholderText = "% от RAP"
-		})
-
-		Btn(row, "OK", {
-			Size = UDim2.fromOffset(42, 24), Position = UDim2.fromOffset(302, 4), BackgroundColor3 = Theme.accent
-		}, function()
-			if mpBox.Text:gsub("%s", "") == "" then
-				cState.manualPrice = ""
-			else
-				local _, clean = ParsePrice(mpBox.Text)
-				if clean then cState.manualPrice = clean; mpBox.Text = clean end
-			end
-			local _, fmtPct = ParseRapPercent(pctBox.Text)
-			if fmtPct then cState.rapPercent = fmtPct; pctBox.Text = fmtPct end
+		Btn(row, "OK", { Size = UDim2.fromOffset(38, 24), Position = UDim2.fromOffset(270, 4), BackgroundColor3 = Theme.accent }, function()
+			if mpBox.Text:gsub("%s", "") == "" then cState.manualPrice = ""
+			else local _, cMp = ParsePrice(mpBox.Text); if cMp then cState.manualPrice = cMp; mpBox.Text = cMp end end
+			local _, fPct = ParseRapPercent(pctBox.Text)
+			if fPct then cState.rapPercent = fPct; pctBox.Text = fPct end
 			SaveSellerNow()
-			RebuildSellList()
 		end)
 
+		if cat == "Pet" then
+			Btn(row, cState.autoSubrules and "Подр: ON" or "Подр: OFF", {
+				Size = UDim2.fromOffset(84, 24), Position = UDim2.fromOffset(314, 4),
+				BackgroundColor3 = cState.autoSubrules and Theme.blue or Theme.card2
+			}, function(b)
+				cState.autoSubrules = not cState.autoSubrules
+				b.Text = cState.autoSubrules and "Подр: ON" or "Подр: OFF"
+				b.BackgroundColor3 = cState.autoSubrules and Theme.blue or Theme.card2
+				SaveSellerNow()
+			end)
+		end
+
 		Btn(row, cState.enabled and "ON" or "OFF", {
-			Size = UDim2.fromOffset(56, 24), Position = UDim2.fromOffset(350, 4),
+			Size = UDim2.fromOffset(52, 24), Position = UDim2.new(1, -60, 0, 4),
 			BackgroundColor3 = cState.enabled and Theme.accent or Theme.red
 		}, function(b)
 			cState.enabled = not cState.enabled
@@ -1265,34 +1374,49 @@ local function BuildUI()
 		end)
 	end
 
-	-- ВКЛАДКА 3: МАРКЕТ И СПИСОК ВЫСТАВКИ (только выбранные вручную + пришедшие по почте)
-	local mSearch = Box(pMarket, "", {
-		Size = UDim2.new(0.42, -4, 0, 28), PlaceholderText = "Поиск предмета (RAP)..."
-	})
-	local mManual = Box(pMarket, "", {
-		Size = UDim2.new(0.22, -4, 0, 28), Position = UDim2.new(0.42, 2, 0, 0),
-		PlaceholderText = "Прайс (пусто=%RAP)"
-	})
-	local mPct = Box(pMarket, "105%", {
-		Size = UDim2.new(0.14, -4, 0, 28), Position = UDim2.new(0.64, 2, 0, 0),
-		PlaceholderText = "% RAP"
-	})
-	Btn(pMarket, "Обн. RAP", {
-		Size = UDim2.new(0.22, 0, 0, 28), Position = UDim2.new(0.78, 2, 0, 0), BackgroundColor3 = Theme.blue
-	}, function() task.spawn(function() MarketSync:Refresh(true) end) end)
+	Lbl(catScroll, "ПОДРАЗДЕЛЫ PET (All Huges / All Titanics / All Gargantuans)", 11, { Size = UDim2.new(1, -6, 0, 22) }, true)
+	for _, subName in ipairs(PET_SUBRULES) do
+		local sCfg = SellerState.petSubrules[subName]
+		local sRow = New("Frame", { Size = UDim2.new(1, -6, 0, 30), BackgroundColor3 = Theme.card2, BorderSizePixel = 0 }, catScroll)
+		Round(sRow, 7)
+		Lbl(sRow, "  • " .. subName, 12, { Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(165, 30) })
+		local sMp = Box(sRow, sCfg.manualPrice, { Size = UDim2.fromOffset(80, 22), Position = UDim2.fromOffset(178, 4), PlaceholderText = "Прайс" })
+		local sPct = Box(sRow, sCfg.rapPercent, { Size = UDim2.fromOffset(66, 22), Position = UDim2.fromOffset(264, 4), PlaceholderText = "% RAP" })
+		Btn(sRow, "OK", { Size = UDim2.fromOffset(38, 22), Position = UDim2.fromOffset(336, 4), BackgroundColor3 = Theme.accent }, function()
+			if sMp.Text:gsub("%s", "") == "" then sCfg.manualPrice = ""
+			else local _, cMp = ParsePrice(sMp.Text); if cMp then sCfg.manualPrice = cMp; sMp.Text = cMp end end
+			local _, fPct = ParseRapPercent(sPct.Text)
+			if fPct then sCfg.rapPercent = fPct; sPct.Text = fPct end
+			SaveSellerNow()
+		end)
+		Btn(sRow, sCfg.enabled and "ON" or "OFF", {
+			Size = UDim2.fromOffset(52, 22), Position = UDim2.new(1, -60, 0, 4),
+			BackgroundColor3 = sCfg.enabled and Theme.accent or Theme.red
+		}, function(b)
+			sCfg.enabled = not sCfg.enabled
+			b.Text = sCfg.enabled and "ON" or "OFF"
+			b.BackgroundColor3 = sCfg.enabled and Theme.accent or Theme.red
+			SaveSellerNow()
+		end)
+	end
+
+	-- МАРКЕТ И СПИСОК ВЫСТАВКИ
+	local mSearch = Box(pMarket, "", { Size = UDim2.new(0.42, -4, 0, 28), PlaceholderText = "Поиск предмета (RAP)..." })
+	local mManual = Box(pMarket, "", { Size = UDim2.new(0.22, -4, 0, 28), Position = UDim2.new(0.42, 2, 0, 0), PlaceholderText = "Прайс (пусто=%RAP)" })
+	local mPct = Box(pMarket, "105%", { Size = UDim2.new(0.14, -4, 0, 28), Position = UDim2.new(0.64, 2, 0, 0), PlaceholderText = "% RAP" })
+	Btn(pMarket, "Обн. RAP", { Size = UDim2.new(0.22, 0, 0, 28), Position = UDim2.new(0.78, 2, 0, 0), BackgroundColor3 = Theme.blue }, function()
+		task.spawn(function() MarketSync:Refresh(true) end)
+	end)
 
 	local mResList = New("ScrollingFrame", {
-		Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 0.48, -34),
+		Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 0.46, -34),
 		BackgroundTransparency = 1, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
 	}, pMarket)
 	New("UIListLayout", { Padding = UDim.new(0, 4) }, mResList)
 
-	Lbl(pMarket, "ВЫСТАВЛЯЮТСЯ ТОЛЬКО ЭТИ (почта + выбранные вручную)", 11, {
-		Position = UDim2.new(0, 0, 0.48, 2), Size = UDim2.new(1, 0, 0, 18)
-	}, true)
-
+	Lbl(pMarket, "СПИСОК ВЫСТАВКИ (1. Ручной прайс / 2. % от RAP)", 11, { Position = UDim2.new(0, 0, 0.46, 2), Size = UDim2.new(1, 0, 0, 18) }, true)
 	local sList = New("ScrollingFrame", {
-		Position = UDim2.new(0, 0, 0.48, 22), Size = UDim2.new(1, 0, 0.52, -22),
+		Position = UDim2.new(0, 0, 0.46, 22), Size = UDim2.new(1, 0, 0.54, -22),
 		BackgroundTransparency = 1, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
 	}, pMarket)
 	New("UIListLayout", { Padding = UDim.new(0, 4) }, sList)
@@ -1304,24 +1428,17 @@ local function BuildUI()
 		for key, item in pairs(SellerState.items) do
 			local row = New("Frame", { Size = UDim2.new(1, -6, 0, 30), BackgroundColor3 = Theme.card, BorderSizePixel = 0 }, sList)
 			Round(row, 6)
-			local srcTag = item.fromMail and "[MAIL] " or ""
+			local tag = item.fromTrade and "[TRADE] " or ""
 			local modeTxt = (item.manualPrice ~= "" and ("Прайс: " .. item.manualPrice)) or ("RAP: " .. tostring(item.rapPercent))
-			Lbl(row, string.format("%s%s [%s] | %s", srcTag, item.name, item.category, modeTxt), 12, {
-				Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -268, 1, 0)
-			})
+			Lbl(row, string.format("%s%s [%s] | %s", tag, item.name, item.category, modeTxt), 12, { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -268, 1, 0) })
 			local eMp = Box(row, item.manualPrice, { Size = UDim2.fromOffset(70, 22), Position = UDim2.new(1, -258, 0, 4), PlaceholderText = "Прайс" })
 			local ePct = Box(row, item.rapPercent, { Size = UDim2.fromOffset(52, 22), Position = UDim2.new(1, -184, 0, 4), PlaceholderText = "%RAP" })
 			Btn(row, "✓", { Size = UDim2.fromOffset(24, 22), Position = UDim2.new(1, -128, 0, 4), BackgroundColor3 = Theme.accent }, function()
-				if eMp.Text:gsub("%s", "") == "" then
-					item.manualPrice = ""
-				else
-					local _, cMp = ParsePrice(eMp.Text)
-					if cMp then item.manualPrice = cMp; eMp.Text = cMp end
-				end
+				if eMp.Text:gsub("%s", "") == "" then item.manualPrice = ""
+				else local _, cMp = ParsePrice(eMp.Text); if cMp then item.manualPrice = cMp; eMp.Text = cMp end end
 				local _, fPct = ParseRapPercent(ePct.Text)
 				if fPct then item.rapPercent = fPct; ePct.Text = fPct end
-				SaveSellerNow()
-				RebuildSellList()
+				SaveSellerNow(); RebuildSellList()
 			end)
 			Btn(row, item.enabled and "ON" or "OFF", {
 				Size = UDim2.fromOffset(44, 22), Position = UDim2.new(1, -100, 0, 4),
@@ -1333,9 +1450,7 @@ local function BuildUI()
 				SaveSellerNow()
 			end)
 			Btn(row, "Убрать", { Size = UDim2.fromOffset(50, 22), Position = UDim2.new(1, -52, 0, 4), BackgroundColor3 = Theme.red }, function()
-				SellerState.items[key] = nil
-				SaveSellerNow()
-				RebuildSellList()
+				SellerState.items[key] = nil; SaveSellerNow(); RebuildSellList()
 			end)
 		end
 	end
@@ -1350,29 +1465,20 @@ local function BuildUI()
 			local row = New("Frame", { Size = UDim2.new(1, -6, 0, 28), BackgroundColor3 = Theme.card, BorderSizePixel = 0 }, mResList)
 			Round(row, 6)
 			local rapStr = (it.rap and it.rap > 0) and Suffix(it.rap) or "нет RAP"
-			Lbl(row, string.format("%s [%s] | RAP: %s", it.name, it.category, rapStr), 12, {
-				Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -100, 1, 0)
-			})
-			Btn(row, "+ Выставить", {
-				Size = UDim2.fromOffset(88, 22), Position = UDim2.new(1, -92, 0, 3), BackgroundColor3 = Theme.accent
-			}, function()
+			Lbl(row, string.format("%s [%s] | RAP: %s", it.name, it.category, rapStr), 12, { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -100, 1, 0) })
+			Btn(row, "+ Выставить", { Size = UDim2.fromOffset(88, 22), Position = UDim2.new(1, -92, 0, 3), BackgroundColor3 = Theme.accent }, function()
 				local cleanMp = ""
 				if mManual.Text:gsub("%s", "") ~= "" then
-					local _, okMp = ParsePrice(mManual.Text)
-					if okMp then cleanMp = okMp end
+					local _, okMp = ParsePrice(mManual.Text); if okMp then cleanMp = okMp end
 				end
 				local _, okPct = ParseRapPercent(mPct.Text)
 				local normCat = NormalizeCategory(it.category)
 				SellerState.items[NormalizeName(it.name)] = {
-					name = it.name,
-					category = normCat,
-					enabled = true,
-					manualPrice = cleanMp,
-					rapPercent = okPct or (SellerState.categories[normCat] and SellerState.categories[normCat].rapPercent) or "105%",
-					fromMail = false,
+					name = it.name, category = normCat, enabled = true,
+					manualPrice = cleanMp, rapPercent = okPct or (SellerState.categories[normCat] and SellerState.categories[normCat].rapPercent) or "105%",
+					fromTrade = false,
 				}
-				SaveSellerNow()
-				RebuildSellList()
+				SaveSellerNow(); RebuildSellList()
 			end)
 		end
 	end
@@ -1383,7 +1489,44 @@ local function BuildUI()
 	MarketUI:RefreshSearch()
 	RebuildSellList()
 
-	-- ВКЛАДКА 4: ЛОГ
+	-- ТРЕЙДЫ (ТОЛЬКО ПО USERID — ЗАЩИТА ОТ СМЕНЫ НИКА)
+	local uidBox = Box(pTrade, "", { Size = UDim2.new(0.55, -6, 0, 28), PlaceholderText = "Введи числовой UserId доверенного аккаунта..." })
+	Btn(pTrade, "+ Добавить UserId", { Size = UDim2.new(0.24, -4, 0, 28), Position = UDim2.new(0.55, 2, 0, 0), BackgroundColor3 = Theme.accent }, function()
+		local numId = tonumber((uidBox.Text:gsub("%D", "")))
+		if numId then
+			SellerState.trustedUserIds[tostring(numId)] = true
+			uidBox.Text = ""
+			SaveSellerNow()
+			PushLog("TRUST", "Добавлен доверенный UserId: " .. tostring(numId))
+		end
+	end)
+	Btn(pTrade, "Мой ID", { Size = UDim2.new(0.21, 0, 0, 28), Position = UDim2.new(0.79, 2, 0, 0), BackgroundColor3 = Theme.blue }, function()
+		if LocalPlayer then uidBox.Text = tostring(LocalPlayer.UserId) end
+	end)
+
+	Lbl(pTrade, "ДОВЕРЕННЫЕ USERID (смена ника игрока на сервере не пропустит чужого)", 11, { Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 0, 18) }, true)
+	local trustScroll = New("ScrollingFrame", {
+		Position = UDim2.fromOffset(0, 58), Size = UDim2.new(1, 0, 1, -58),
+		BackgroundTransparency = 1, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
+	}, pTrade)
+	New("UIListLayout", { Padding = UDim.new(0, 4) }, trustScroll)
+
+	local function RefreshTrustedList()
+		for _, ch in ipairs(trustScroll:GetChildren()) do if ch:IsA("GuiObject") then ch:Destroy() end end
+		for uidStr, okVal in pairs(SellerState.trustedUserIds) do
+			if okVal then
+				local row = New("Frame", { Size = UDim2.new(1, -6, 0, 28), BackgroundColor3 = Theme.card, BorderSizePixel = 0 }, trustScroll)
+				Round(row, 6)
+				Lbl(row, "UserId: " .. tostring(uidStr), 12, { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -90, 1, 0) })
+				Btn(row, "Удалить", { Size = UDim2.fromOffset(72, 22), Position = UDim2.new(1, -78, 0, 3), BackgroundColor3 = Theme.red }, function()
+					SellerState.trustedUserIds[uidStr] = nil; SaveSellerNow(); RefreshTrustedList()
+				end)
+			end
+		end
+	end
+	RefreshTrustedList()
+
+	-- ЛОГ
 	local logScroll = New("ScrollingFrame", {
 		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScrollBarThickness = 5,
 		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
@@ -1396,8 +1539,7 @@ local function BuildUI()
 			if not logScroll.Parent or type(rec) ~= "table" then return end
 			logSeq += 1
 			local r = New("Frame", {
-				Size = UDim2.new(1, -6, 0, 26), BackgroundColor3 = Theme.card,
-				BorderSizePixel = 0, LayoutOrder = -logSeq
+				Size = UDim2.new(1, -6, 0, 26), BackgroundColor3 = Theme.card, BorderSizePixel = 0, LayoutOrder = -logSeq
 			}, logScroll)
 			Round(r, 6)
 			Lbl(r, string.format("[%s] (%s) %s", os.date("%H:%M:%S", rec.t or os.time()), tostring(rec.kind), tostring(rec.text)), 11, {
@@ -1405,7 +1547,6 @@ local function BuildUI()
 			})
 		end)
 	end
-
 	for _, rec in ipairs(SellerState.logs) do AddLogRow(rec) end
 
 	RefreshUI = function()
@@ -1413,10 +1554,11 @@ local function BuildUI()
 			if not Alive or not gui.Parent then return end
 			stLbl.Text = StatusLine
 			local s = SellerState.stats
-			statLbl.Text = string.format("Почта забрана: %d  |  Выставлено: %d  |  Перевыставлено стаков: %d",
-				s.claimed or 0, s.listed or 0, s.relisted or 0)
-			srvLbl.Text = string.format("Текущий сервер: %s (игроков: %d)",
-				game.PlaceId == PLAZA_PLACE_ID and "Trading Plaza" or tostring(game.PlaceId), #Players:GetPlayers())
+			statLbl.Text = string.format("Трейдов принято: %d  |  Выставлено: %d  |  Перевыставлено: %d  |  Переездов: %d",
+				s.tradedIn or 0, s.listed or 0, s.relisted or 0, s.relocated or 0)
+			slotLbl.Text = string.format("Мир: %s | Свободно слотов: %d (уход при < %d, цель %d+)",
+				game.PlaceId == PLAZA_PLACE_ID and "Trading Plaza" or tostring(game.PlaceId),
+				EstimateCurrentFreeSlots(), SellerState.relocateBelowSlots or RELOCATE_BELOW_SLOTS, SellerState.minFreeSlots or MIN_FREE_SLOTS_TARGET)
 		end)
 	end
 
@@ -1439,12 +1581,9 @@ end)
 
 task.spawn(function()
 	task.wait(1)
-	if game.PlaceId == PLAZA_PLACE_ID then
-		pcall(EnsureBoothOpen)
-		pcall(CheckAndClaimMailbox)
-	end
+	SyncSellerBridge()
 	while Alive do
 		ProcessSellingCycle()
-		task.wait(math.min(SCAN_INTERVAL, MAIL_INTERVAL))
+		task.wait(SCAN_INTERVAL)
 	end
 end)
