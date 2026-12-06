@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v3.1 Seller Fixed"
+local SCRIPT_VERSION = "v3.2 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -2031,7 +2031,7 @@ local function CollectInventoryStacks()
 							local sKey = cat .. "::uid::" .. uidStr
 							stacks[sKey] = {
 								key = sKey, name = name, category = cat, totalAmount = 1,
-								firstUid = uid, sampleData = itemData, allowRelist = false,
+								firstUid = uid, uids = { uid }, sampleData = itemData, allowRelist = false,
 							}
 						else
 							local sKey = cat .. "::stack::" .. NormalizeName(name)
@@ -2039,11 +2039,12 @@ local function CollectInventoryStacks()
 							if not entry then
 								entry = {
 									key = sKey, name = name, category = cat, totalAmount = 0,
-									firstUid = uid, sampleData = itemData, allowRelist = true,
+									firstUid = uid, uids = {}, sampleData = itemData, allowRelist = true,
 								}
 								stacks[sKey] = entry
 							end
 							entry.totalAmount += amt
+							entry.uids[#entry.uids + 1] = uid
 						end
 					end
 				end
@@ -2051,6 +2052,37 @@ local function CollectInventoryStacks()
 		end
 	end
 	return stacks
+end
+
+local function TryCreateStackListing(st, sellPrice)
+	local candidateUids = {}
+	local seen = {}
+	for _, u in ipairs(st.uids or {}) do
+		local su = tostring(u)
+		if not seen[su] then
+			seen[su] = true
+			candidateUids[#candidateUids + 1] = u
+		end
+	end
+	if st.firstUid and not seen[tostring(st.firstUid)] then
+		candidateUids[#candidateUids + 1] = st.firstUid
+	end
+
+	for _, uid in ipairs(candidateUids) do
+		local created = InvokeCreateListing(uid, sellPrice, st.totalAmount)
+		if created then
+			return uid, st.totalAmount, created
+		end
+	end
+
+	for _, uid in ipairs(candidateUids) do
+		local createdSingle = InvokeCreateListing(uid, sellPrice, 1)
+		if createdSingle then
+			return uid, 1, createdSingle
+		end
+	end
+
+	return nil, 0, nil
 end
 
 local function ManualRefreshRapAndRelist()
@@ -2068,20 +2100,20 @@ local function ManualRefreshRapAndRelist()
 				local freshPrice, freshRap, cat = LockPriceForItem(st.name, st.category, st.sampleData, true)
 				if freshPrice and freshPrice > 0 then
 					InvokeRemoveListing(prev.uid)
-					task.wait(0.25)
-					local created = InvokeCreateListing(st.firstUid, freshPrice, st.totalAmount)
+					task.wait(0.35)
+					local usedUid, usedAmt, created = TryCreateStackListing(st, freshPrice)
 					if created then
 						activeStacks[sKey] = {
-							uid = st.firstUid,
-							amount = st.totalAmount,
+							uid = usedUid,
+							amount = usedAmt,
 							price = freshPrice,
 							name = st.name,
 							cat = cat,
 						}
 						relistedCount += 1
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
-						PushLog("MANUAL-RAP", string.format("%s x%d -> %s (RAP %s)", st.name, st.totalAmount, Suffix(freshPrice), Suffix(freshRap)))
-						task.wait(0.25)
+						PushLog("MANUAL-RAP", string.format("%s x%d -> %s (RAP %s)", st.name, usedAmt, Suffix(freshPrice), Suffix(freshRap)))
+						task.wait(0.3)
 					end
 				end
 			end
@@ -2127,26 +2159,28 @@ local function ProcessSellingCycle()
 				if prev and st.allowRelist and (prev.amount ~= targetAmt or tostring(prev.uid) ~= tostring(st.firstUid)) then
 					handledAny = true
 					InvokeRemoveListing(prev.uid)
-					if tostring(prev.uid) ~= tostring(st.firstUid) then
-						InvokeRemoveListing(st.firstUid)
+					for _, u in ipairs(st.uids or {}) do
+						InvokeRemoveListing(u)
 					end
-					task.wait(0.35)
-					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
+					task.wait(0.45)
+
+					local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
 					if created then
-						activeStacks[sKey] = { uid = st.firstUid, amount = targetAmt, price = sellPrice, name = st.name, cat = cat }
+						activeStacks[sKey] = { uid = usedUid, amount = usedAmt, price = sellPrice, name = st.name, cat = cat }
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
-						PushLog("RELIST", string.format("%s: %d -> %d шт по %s (RAP %s)", st.name, prev.amount, targetAmt, Suffix(sellPrice), Suffix(rap)))
+						PushLog("RELIST", string.format("%s: %d -> %d шт по %s (RAP %s)", st.name, prev.amount, usedAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
 					else
+						activeStacks[sKey] = nil
 						PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (uid=%s, amt=%d)", st.name, tostring(st.firstUid), targetAmt))
 					end
 				elseif not prev then
 					handledAny = true
-					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
+					local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
 					if created then
-						activeStacks[sKey] = { uid = st.firstUid, amount = targetAmt, price = sellPrice, name = st.name, cat = cat }
+						activeStacks[sKey] = { uid = usedUid, amount = usedAmt, price = sellPrice, name = st.name, cat = cat }
 						SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
-						PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, targetAmt, Suffix(sellPrice), Suffix(rap)))
+						PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
 					else
 						PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, price=%s)", st.name, tostring(st.firstUid), Suffix(sellPrice)))
