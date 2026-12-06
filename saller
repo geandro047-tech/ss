@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v2.6 Seller Fixed"
+local SCRIPT_VERSION = "v2.7 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -1363,8 +1363,10 @@ local function ComputeListingPrice(itemName, category, itemData)
 end
 
 -- ============================================================================
--- СИСТЕМА ТРЕЙДОВ (ТОЛЬКО ПРИЁМ ОТ SNIPER + НАДЁЖНЫЙ ПРИЁМ ПРЕДЛОЖЕНИЯ)
+-- СИСТЕМА ТРЕЙДОВ (ПРИЁМ ОТ SNIPER + ФОЛБЭК ЗАПРОС + НАДЁЖНОЕ ПОДТВЕРЖДЕНИЕ)
 -- ============================================================================
+local TRADE_FALLBACK_WAIT_SECONDS = 8
+local TRADE_FALLBACK_RETRY_SECONDS = 10
 local TRADE_FORCE_RESET_AFTER = 120
 
 local ActiveTradeId = nil
@@ -1373,6 +1375,7 @@ local PartnerReady = false
 local PartnerConfirmed = false
 local SelfReadySent = false
 local SelfConfirmedSent = false
+local LastFallbackSentAt = 0
 local TradeWatchStartedAt = 0
 local TradeWatchPartnerId = nil
 local IncomingTradeSeenForPartner = {}
@@ -1427,35 +1430,51 @@ local function ExtractTradeSessionId(...)
 	return ActiveTradeId
 end
 
-local function IsTradeGuiVisible()
-	local containers = {}
-	if LocalPlayer then
-		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-		if pg then containers[#containers + 1] = pg end
-	end
-	if CoreGui then containers[#containers + 1] = CoreGui end
-
-	for _, root in ipairs(containers) do
-		for _, gui in ipairs(root:GetChildren()) do
-			if gui ~= GuiRoot and (gui:IsA("ScreenGui") or gui:IsA("GuiObject")) then
-				local lowName = gui.Name:lower()
-				if lowName:find("trade", 1, true) then
-					if gui:IsA("ScreenGui") and gui.Enabled then
+local function ScanGuiContainerForTrade(root)
+	if not root then return false end
+	local ok, children = pcall(function() return root:GetChildren() end)
+	if not ok or type(children) ~= "table" then return false end
+	for _, gui in ipairs(children) do
+		local okG, isValid = pcall(function()
+			if gui == GuiRoot then return false end
+			if not (gui:IsA("ScreenGui") or gui:IsA("GuiObject")) then return false end
+			local lowName = gui.Name:lower()
+			if lowName:find("trade", 1, true) then
+				if gui:IsA("ScreenGui") and gui.Enabled then return true end
+				if gui:IsA("GuiObject") and gui.Visible then return true end
+			end
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if desc:IsA("GuiObject") and desc.Visible then
+					local dLow = desc.Name:lower()
+					if dLow:find("trade", 1, true) and (
+						dLow:find("offer", 1, true)
+						or dLow:find("ready", 1, true)
+						or dLow:find("confirm", 1, true)
+						or dLow:find("window", 1, true)
+						or dLow:find("main", 1, true)
+					) then
 						return true
-					elseif gui:IsA("GuiObject") and gui.Visible then
-						return true
-					end
-				end
-				for _, desc in ipairs(gui:GetDescendants()) do
-					if desc:IsA("GuiObject") and desc.Visible then
-						local dLow = desc.Name:lower()
-						if (dLow:find("trade", 1, true) and (dLow:find("offer", 1, true) or dLow:find("ready", 1, true) or dLow:find("confirm", 1, true) or dLow:find("window", 1, true) or dLow:find("main", 1, true))) then
-							return true
-						end
 					end
 				end
 			end
+			return false
+		end)
+		if okG and isValid then
+			return true
 		end
+	end
+	return false
+end
+
+local function IsTradeGuiVisible()
+	if LocalPlayer then
+		local okPg, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+		if okPg and pg and ScanGuiContainerForTrade(pg) then
+			return true
+		end
+	end
+	if CoreGui and ScanGuiContainerForTrade(CoreGui) then
+		return true
 	end
 	return false
 end
@@ -1518,6 +1537,16 @@ end
 
 local function SendTradeReadyStep(tradeId)
 	local sent = false
+	if TradingCmds then
+		for _, fnName in ipairs({ "SetReady", "Ready", "ToggleReady" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				pcall(fn, TradingCmds, true)
+				pcall(fn, true)
+				sent = true
+			end
+		end
+	end
 	if Remotes.TradeSetReady then
 		if tradeId ~= nil then
 			if FireOrInvoke(Remotes.TradeSetReady, tradeId, true, 2) then sent = true end
@@ -1531,6 +1560,16 @@ end
 
 local function SendTradeConfirmStep(tradeId)
 	local sent = false
+	if TradingCmds then
+		for _, fnName in ipairs({ "SetConfirmed", "Confirm", "Accept" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				pcall(fn, TradingCmds, true)
+				pcall(fn, true)
+				sent = true
+			end
+		end
+	end
 	if Remotes.TradeSetConfirmed then
 		if tradeId ~= nil then
 			if FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true, 2) then sent = true end
@@ -1566,36 +1605,42 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 
 	PushLog("TRADE", string.format("Сессия трейда с %s (id=%s)", tostring(partnerUid), tostring(ActiveTradeId or "gui/auto")))
 
-	while Alive and not SellerState.paused and (os.clock() - startClock) < 150 do
-		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + 15)
-		local guiOpen = IsTradeGuiVisible()
+	local okLoop, errLoop = pcall(function()
+		while Alive and not SellerState.paused and (os.clock() - startClock) < 150 do
+			LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + 15)
+			local guiOpen = IsTradeGuiVisible()
 
-		if ActiveTradeId and Remotes.TradeAlive and (os.clock() - lastAliveAt) >= 0.9 then
-			lastAliveAt = os.clock()
-			FireOrInvoke(Remotes.TradeAlive, ActiveTradeId, os.clock())
-		end
-
-		if (guiOpen or ActiveTradeId ~= nil or PartnerReady) and (os.clock() - lastReadyTryAt) >= 1.1 then
-			lastReadyTryAt = os.clock()
-			if SendTradeReadyStep(ActiveTradeId) then
-				SelfReadySent = true
+			if ActiveTradeId and Remotes.TradeAlive and (os.clock() - lastAliveAt) >= 0.9 then
+				lastAliveAt = os.clock()
+				FireOrInvoke(Remotes.TradeAlive, ActiveTradeId, os.clock())
 			end
-		end
 
-		if (guiOpen or ActiveTradeId ~= nil or SelfReadySent or PartnerConfirmed) and (os.clock() - lastConfirmTryAt) >= 1.2 then
-			lastConfirmTryAt = os.clock()
-			if SendTradeConfirmStep(ActiveTradeId) then
-				SelfConfirmedSent = true
+			if (guiOpen or ActiveTradeId ~= nil or PartnerReady) and (os.clock() - lastReadyTryAt) >= 1.1 then
+				lastReadyTryAt = os.clock()
+				if SendTradeReadyStep(ActiveTradeId) then
+					SelfReadySent = true
+				end
 			end
-		end
 
-		if not guiOpen and SelfReadySent and SelfConfirmedSent and ((os.clock() - startClock) > 2.5) then
-			break
+			if (guiOpen or ActiveTradeId ~= nil or SelfReadySent or PartnerConfirmed) and (os.clock() - lastConfirmTryAt) >= 1.2 then
+				lastConfirmTryAt = os.clock()
+				if SendTradeConfirmStep(ActiveTradeId) then
+					SelfConfirmedSent = true
+				end
+			end
+
+			if not guiOpen and SelfReadySent and SelfConfirmedSent and ((os.clock() - startClock) > 2.5) then
+				break
+			end
+			if not guiOpen and ActiveTradeId == nil and (os.clock() - startClock) > 12 then
+				break
+			end
+			task.wait(0.3)
 		end
-		if not guiOpen and ActiveTradeId == nil and (os.clock() - startClock) > 10 then
-			break
-		end
-		task.wait(0.3)
+	end)
+
+	if not okLoop then
+		PushLog("TRADE-ERR", tostring(errLoop))
 	end
 
 	task.wait(1.0)
@@ -1630,24 +1675,82 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 		end
 	end
 	if TradingCmds then
-		for _, fnName in ipairs({ "Accept", "AcceptRequest", "Join", "Open" }) do
+		for _, fnName in ipairs({ "Accept", "AcceptRequest", "Join", "Open", "Respond" }) do
 			local fn = rawget(TradingCmds, fnName)
 			if type(fn) == "function" then
-				if pl then pcall(fn, TradingCmds, pl); pcall(fn, pl) end
-				if sessionId ~= nil then pcall(fn, TradingCmds, sessionId); pcall(fn, sessionId) end
+				if pl then
+					pcall(fn, TradingCmds, pl, true)
+					pcall(fn, TradingCmds, pl)
+					pcall(fn, pl, true)
+					pcall(fn, pl)
+				end
+				if sessionId ~= nil then
+					pcall(fn, TradingCmds, sessionId, true)
+					pcall(fn, TradingCmds, sessionId)
+					pcall(fn, sessionId, true)
+					pcall(fn, sessionId)
+				end
 			end
 		end
 	end
 	if Remotes.TradeAccept then
 		if sessionId ~= nil then
+			FireOrInvoke(Remotes.TradeAccept, sessionId, true)
 			FireOrInvoke(Remotes.TradeAccept, sessionId)
 			if pl then FireOrInvoke(Remotes.TradeAccept, pl, sessionId) end
 		end
 		if pl then
+			FireOrInvoke(Remotes.TradeAccept, pl, true)
 			FireOrInvoke(Remotes.TradeAccept, pl)
+			FireOrInvoke(Remotes.TradeAccept, pl.UserId, true)
 			FireOrInvoke(Remotes.TradeAccept, pl.UserId)
 		end
 	end
+	if Network then
+		for _, inst in ipairs(Network:GetDescendants()) do
+			if (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")) then
+				local low = inst.Name:lower()
+				if low:find("trading", 1, true) and (low:find("accept", 1, true) or low:find("incoming", 1, true) or low:find("respond", 1, true)) then
+					if sessionId ~= nil then
+						FireOrInvoke(inst, sessionId, true)
+						FireOrInvoke(inst, sessionId)
+					end
+					if pl then
+						FireOrInvoke(inst, pl, true)
+						FireOrInvoke(inst, pl)
+						FireOrInvoke(inst, pl.UserId)
+					end
+				end
+			end
+		end
+	end
+end
+
+local function SendFallbackTradeRequestToPlayer(pl)
+	if not pl or not pl.UserId then return false end
+	if TradingCmds then
+		for _, fnName in ipairs({ "Request", "SendRequest", "Invite" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				local ok, res = pcall(fn, TradingCmds, pl)
+				if not ok then ok, res = pcall(fn, pl) end
+				if ok then
+					local sid = ExtractTradeSessionId(res)
+					if sid ~= nil then ActiveTradeId = sid end
+					return true
+				end
+			end
+		end
+	end
+	if Remotes.TradeRequest then
+		local ok, res = FireOrInvoke(Remotes.TradeRequest, pl)
+		if ok then
+			local sid = ExtractTradeSessionId(res)
+			if sid ~= nil then ActiveTradeId = sid end
+			return true
+		end
+	end
+	return false
 end
 
 local function HandleIncomingTradeEvent(a1, a2, a3, a4)
@@ -1657,7 +1760,8 @@ local function HandleIncomingTradeEvent(a1, a2, a3, a4)
 	if sessionId ~= nil then ActiveTradeId = sessionId end
 
 	if not foundUid then
-		foundUid = ActivePartnerId or TradeWatchPartnerId
+		local trustedPl = FindTrustedPlayerOnServer()
+		foundUid = ActivePartnerId or TradeWatchPartnerId or (trustedPl and trustedPl.UserId)
 	end
 
 	if foundUid then
@@ -1679,8 +1783,8 @@ end
 local function BindTradingListeners()
 	if not Network then return end
 	for _, inst in ipairs(Network:GetDescendants()) do
+		local low = inst.Name:lower()
 		if inst:IsA("RemoteEvent") then
-			local low = inst.Name:lower()
 			if low:find("trading", 1, true) and (low:find("request", 1, true) or low:find("created", 1, true) or low:find("incoming", 1, true) or low:find("invite", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
 					HandleIncomingTradeEvent(a1, a2, a3, a4)
@@ -1782,189 +1886,18 @@ local function RecoverMissingOrStuckTrade()
 	if (now - lastIncomingAt) < 12 and not TradeBusy then
 		AcceptIncomingRequestIfPossible(trustedPl.UserId, ActiveTradeId)
 		task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
-	end
-end
-
--- ============================================================================
--- ВЫСТАВЛЕНИЕ ЛОТОВ И РУЧНОЕ ОБНОВЛЕНИЕ RAP
--- ============================================================================
-local activeStacks = {}
-
-local function InvokeRemoveListing(uid)
-	if not uid then return false end
-	if Remotes.RemoveListing then
-		local ok, res = FireOrInvoke(Remotes.RemoveListing, tostring(uid))
-		if ok and res ~= false then return true end
-	end
-	return false
-end
-
-local function InvokeCreateListing(uid, price, amount)
-	if not uid or not price or price <= 0 then return nil end
-	if Remotes.CreateListing then
-		local ok, res = FireOrInvoke(Remotes.CreateListing, tostring(uid), math.floor(price), math.max(1, math.floor(amount or 1)))
-		if ok and res ~= false then return res end
-	end
-	return nil
-end
-
-local function IsNonStackableItem(category, itemData)
-	local cat = NormalizeCategory(category)
-	if cat == "Pet" then return true end
-	local idStr = tostring((type(itemData) == "table" and (itemData.id or itemData.Name)) or ""):lower()
-	return idStr:find("huge", 1, true) or idStr:find("titanic", 1, true) or idStr:find("gargantuan", 1, true)
-end
-
-local function CollectInventoryStacks()
-	local stacks = {}
-	if not SaveMod or type(SaveMod.Get) ~= "function" then return stacks end
-	local ok, saveData = pcall(SaveMod.Get)
-	local inv = ok and type(saveData) == "table" and saveData.Inventory or nil
-	if type(inv) ~= "table" then return stacks end
-
-	for rawCat, itemsByUid in pairs(inv) do
-		if type(itemsByUid) == "table" then
-			for uid, itemData in pairs(itemsByUid) do
-				if type(itemData) == "table" then
-					local name = tostring(itemData.id or itemData.Name or "")
-					if name ~= "" then
-						local cat = NormalizeCategory(rawCat, name)
-						local uidStr = tostring(uid)
-						local amt = math.max(1, math.floor(tonumber(itemData._am or itemData.Amount) or 1))
-						if IsNonStackableItem(cat, itemData) then
-							local sKey = cat .. "::uid::" .. uidStr
-							stacks[sKey] = {
-								key = sKey, name = name, category = cat, totalAmount = 1,
-								firstUid = uid, sampleData = itemData, allowRelist = false,
-							}
-						else
-							local sKey = cat .. "::stack::" .. NormalizeName(name)
-							local entry = stacks[sKey]
-							if not entry then
-								entry = {
-									key = sKey, name = name, category = cat, totalAmount = 0,
-									firstUid = uid, sampleData = itemData, allowRelist = true,
-								}
-								stacks[sKey] = entry
-							end
-							entry.totalAmount += amt
-						end
-					end
-				end
-			end
-		end
-	end
-	return stacks
-end
-
-local function ManualRefreshRapAndRelist()
-	if Busy or not Alive then return end
-	Busy = true
-	pcall(function()
-		SetStatus("Ручное обновление RAP и перевыставка лотов...")
-		MarketSync:Refresh(true)
-		local stacks = CollectInventoryStacks()
-		local relistedCount = 0
-
-		for sKey, prev in pairs(activeStacks) do
-			local st = stacks[sKey]
-			if st then
-				local freshPrice, freshRap, cat = LockPriceForItem(st.name, st.category, st.sampleData, true)
-				if freshPrice and freshPrice > 0 then
-					InvokeRemoveListing(prev.uid)
-					task.wait(0.25)
-					local created = InvokeCreateListing(st.firstUid, freshPrice, st.totalAmount)
-					if created then
-						activeStacks[sKey] = {
-							uid = st.firstUid,
-							amount = st.totalAmount,
-							price = freshPrice,
-							name = st.name,
-							cat = cat,
-						}
-						relistedCount += 1
-						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
-						PushLog("MANUAL-RAP", string.format("%s x%d -> %s (RAP %s)", st.name, st.totalAmount, Suffix(freshPrice), Suffix(freshRap)))
-						task.wait(0.25)
-					end
-				end
-			end
-		end
-
-		SaveSellerNow(true)
-		SetStatus(string.format("Готово: обновлено и перевыставлено лотов: %d", relistedCount))
-	end)
-	Busy = false
-end
-
-local function ProcessSellingCycle()
-	if Busy or not Alive or Hopping or SellerState.paused then return end
-
-	if not EnsureInValidPlazaServer() then
 		return
 	end
 
-	SyncSellerBridge()
-	RecoverMissingOrStuckTrade()
-
-	if TradeBusy or IsTradeGuiVisible() then
-		return
-	end
-
-	Busy = true
-	pcall(function()
-		local boothReady = EnsureBoothOpen()
-		if not boothReady then
-			return
-		end
-
-		local stacks = CollectInventoryStacks()
-		local handledAny = false
-
-		for sKey, st in pairs(stacks) do
-			if not Alive or SellerState.paused or TradeBusy or IsTradeGuiVisible() then break end
-			local sellPrice, rap, cat = ComputeListingPrice(st.name, st.category, st.sampleData)
-			if sellPrice and sellPrice > 0 then
-				local prev = activeStacks[sKey]
-				local targetAmt = st.totalAmount
-
-				if prev and st.allowRelist and prev.amount ~= targetAmt then
-					handledAny = true
-					InvokeRemoveListing(prev.uid)
-					task.wait(0.35)
-					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
-					if created then
-						activeStacks[sKey] = { uid = st.firstUid, amount = targetAmt, price = sellPrice, name = st.name, cat = cat }
-						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
-						PushLog("RELIST", string.format("%s: %d -> %d шт по %s (RAP %s)", st.name, prev.amount, targetAmt, Suffix(sellPrice), Suffix(rap)))
-						task.wait(0.3)
-					end
-				elseif not prev then
-					handledAny = true
-					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
-					if created then
-						activeStacks[sKey] = { uid = st.firstUid, amount = targetAmt, price = sellPrice, name = st.name, cat = cat }
-						SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
-						PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, targetAmt, Suffix(sellPrice), Suffix(rap)))
-						task.wait(0.3)
-					end
-				end
-			else
-				local prev = activeStacks[sKey]
-				if prev then
-					handledAny = true
-					InvokeRemoveListing(prev.uid)
-					activeStacks[sKey] = nil
-					PushLog("UNLIST", "Снят с продажи (исключён): " .. tostring(st.name))
-					task.wait(0.25)
-				end
+	if not TradeBusy and ActiveTradeId == nil and not guiOpen then
+		if (now - TradeWatchStartedAt) >= TRADE_FALLBACK_WAIT_SECONDS and (now - LastFallbackSentAt) >= TRADE_FALLBACK_RETRY_SECONDS then
+			LastFallbackSentAt = now
+			if SendFallbackTradeRequestToPlayer(trustedPl) then
+				PushLog("TRADE-FALLBACK", string.format("Запрос не прошёл за %.0fs — отправил трейд %s (%d)", now - TradeWatchStartedAt, trustedPl.Name, trustedPl.UserId))
+				task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
 			end
 		end
-
-		if handledAny then SaveSellerNow(true) end
-		SetStatus(string.format("Seller активен | Стенд открыт | Свободно слотов: %d/%d", EstimateCurrentFreeSlots(), GetServerMaxPlayers()))
-	end)
-	Busy = false
+	end
 end
 
 -- ============================================================================
