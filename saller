@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v2.9 Seller Fixed"
+local SCRIPT_VERSION = "v3 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -1686,6 +1686,15 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	SyncSellerBridge()
 end
 
+local function SafeGetGuiText(inst)
+	if not inst then return "" end
+	if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+		local ok, val = pcall(function() return inst.Text end)
+		if ok and type(val) == "string" then return val end
+	end
+	return ""
+end
+
 local function ClickAcceptTradeButtonInGui()
 	local clicked = false
 	if not LocalPlayer then return false end
@@ -1695,7 +1704,7 @@ local function ClickAcceptTradeButtonInGui()
 	for _, desc in ipairs(pg:GetDescendants()) do
 		if desc == GuiRoot or (GuiRoot and desc:IsDescendantOf(GuiRoot)) then continue end
 		if desc:IsA("GuiButton") and desc.Visible then
-			local txt = tostring(desc.Text or ""):lower()
+			local txt = SafeGetGuiText(desc):lower()
 			local nm = tostring(desc.Name or ""):lower()
 			if txt == "yes!" or txt == "yes" or txt == "accept" or nm == "yes" or nm:find("accept", 1, true) then
 				local anc = desc.Parent
@@ -1703,12 +1712,10 @@ local function ClickAcceptTradeButtonInGui()
 				for _ = 1, 5 do
 					if not anc then break end
 					for _, sub in ipairs(anc:GetDescendants()) do
-						if sub:IsA("TextLabel") or sub:IsA("TextButton") then
-							local st = tostring(sub.Text or ""):lower()
-							if st:find("trade", 1, true) or st:find("accept", 1, true) then
-								nearTrade = true
-								break
-							end
+						local st = SafeGetGuiText(sub):lower()
+						if st ~= "" and (st:find("trade", 1, true) or st:find("accept", 1, true)) then
+							nearTrade = true
+							break
 						end
 					end
 					if nearTrade then break end
@@ -2117,9 +2124,12 @@ local function ProcessSellingCycle()
 				local prev = activeStacks[sKey]
 				local targetAmt = st.totalAmount
 
-				if prev and st.allowRelist and prev.amount ~= targetAmt then
+				if prev and st.allowRelist and (prev.amount ~= targetAmt or tostring(prev.uid) ~= tostring(st.firstUid)) then
 					handledAny = true
 					InvokeRemoveListing(prev.uid)
+					if tostring(prev.uid) ~= tostring(st.firstUid) then
+						InvokeRemoveListing(st.firstUid)
+					end
 					task.wait(0.35)
 					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
 					if created then
@@ -2127,6 +2137,8 @@ local function ProcessSellingCycle()
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
 						PushLog("RELIST", string.format("%s: %d -> %d шт по %s (RAP %s)", st.name, prev.amount, targetAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
+					else
+						PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (uid=%s, amt=%d)", st.name, tostring(st.firstUid), targetAmt))
 					end
 				elseif not prev then
 					handledAny = true
