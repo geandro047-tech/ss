@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v2.8 Seller Fixed"
+local SCRIPT_VERSION = "v2.9 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -410,6 +410,8 @@ local function DefaultSellerState()
 		paused = false,
 		autoJoinPlaza = true,
 		autoOpenBooth = true,
+		autoSellFromTrade = true,
+		tradeRapPercent = "105%",
 		minFreeSlots = MIN_FREE_SLOTS_TARGET,
 		relocateBelowSlots = RELOCATE_BELOW_SLOTS,
 		minOnlinePlayers = MIN_ONLINE_PLAYERS,
@@ -435,6 +437,8 @@ local function LoadSellerState()
 	if type(raw.paused) == "boolean" then d.paused = raw.paused end
 	if type(raw.autoJoinPlaza) == "boolean" then d.autoJoinPlaza = raw.autoJoinPlaza end
 	if type(raw.autoOpenBooth) == "boolean" then d.autoOpenBooth = raw.autoOpenBooth end
+	if type(raw.autoSellFromTrade) == "boolean" then d.autoSellFromTrade = raw.autoSellFromTrade end
+	if type(raw.tradeRapPercent) == "string" and raw.tradeRapPercent ~= "" then d.tradeRapPercent = raw.tradeRapPercent end
 	if type(raw.minFreeSlots) == "number" then d.minFreeSlots = math.max(MIN_FREE_SLOTS_TARGET, math.floor(raw.minFreeSlots)) end
 	if type(raw.relocateBelowSlots) == "number" then d.relocateBelowSlots = math.max(1, math.floor(raw.relocateBelowSlots)) end
 	if type(raw.minOnlinePlayers) == "number" then d.minOnlinePlayers = math.max(1, math.floor(raw.minOnlinePlayers)) end
@@ -548,16 +552,23 @@ local function AllowItemForSale(itemName, rawCategory, fromTrade)
 	if key == "" then return false end
 	local cat = NormalizeCategory(rawCategory, cleanName)
 	local catCfg = SellerState.categories[cat]
+	local defaultPct = (fromTrade and SellerState.tradeRapPercent) or (catCfg and catCfg.rapPercent) or "105%"
 	if SellerState.items[key] then
-		if fromTrade then SellerState.items[key].fromTrade = true end
+		if fromTrade then
+			SellerState.items[key].fromTrade = true
+			if SellerState.autoSellFromTrade then
+				SellerState.items[key].enabled = true
+				SellerState.items[key].rapPercent = SellerState.tradeRapPercent or SellerState.items[key].rapPercent
+			end
+		end
 		return false
 	end
 	SellerState.items[key] = {
 		name = cleanName,
 		category = cat,
-		enabled = true,
+		enabled = fromTrade and (SellerState.autoSellFromTrade ~= false) or true,
 		manualPrice = "",
-		rapPercent = (catCfg and catCfg.rapPercent) or "105%",
+		rapPercent = defaultPct,
 		fromTrade = fromTrade == true,
 	}
 	return true
@@ -1279,10 +1290,21 @@ end
 local function ResolveSellRule(itemName, rawCategory, itemData)
 	local cat = NormalizeCategory(rawCategory, itemName)
 	local catCfg = SellerState.categories[cat]
-	if catCfg and catCfg.enabled == false then return nil, cat end
-
 	local key = NormalizeName(itemName)
 	local itemCfg = SellerState.items[key]
+
+	if itemCfg and itemCfg.fromTrade == true and SellerState.autoSellFromTrade == true then
+		if itemCfg.enabled == false then return nil, cat end
+		local pctStr = (itemCfg.rapPercent ~= "" and itemCfg.rapPercent) or SellerState.tradeRapPercent or "105%"
+		local manualStr = itemCfg.manualPrice or ""
+		return {
+			category = cat,
+			manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
+			rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
+		}, cat
+	end
+
+	if catCfg and catCfg.enabled == false then return nil, cat end
 
 	if itemCfg then
 		if itemCfg.enabled == false then return nil, cat end
@@ -2114,6 +2136,8 @@ local function ProcessSellingCycle()
 						SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
 						PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, targetAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
+					else
+						PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, price=%s)", st.name, tostring(st.firstUid), Suffix(sellPrice)))
 					end
 				end
 			else
@@ -2537,8 +2561,45 @@ local function BuildUI()
 		end
 	end)
 
-	Btn(pTrade, "Автоприём друзей: " .. (SellerState.acceptFriends and "ON" or "OFF"), {
+	Btn(pTrade, "Автопродажа с трейда: " .. (SellerState.autoSellFromTrade and "ON" or "OFF"), {
 		Size = UDim2.fromOffset(220, 26), Position = UDim2.fromOffset(0, 54),
+		BackgroundColor3 = SellerState.autoSellFromTrade and Theme.accent or Theme.card2
+	}, function(b)
+		SellerState.autoSellFromTrade = not SellerState.autoSellFromTrade
+		b.Text = "Автопродажа с трейда: " .. (SellerState.autoSellFromTrade and "ON" or "OFF")
+		b.BackgroundColor3 = SellerState.autoSellFromTrade and Theme.accent or Theme.card2
+		SaveSellerNow(true)
+	end)
+
+	local tradePctBox = Box(pTrade, SellerState.tradeRapPercent or "105%", {
+		Size = UDim2.fromOffset(74, 26), Position = UDim2.fromOffset(228, 54),
+		PlaceholderText = "% RAP"
+	})
+
+	Btn(pTrade, "OK", {
+		Size = UDim2.fromOffset(44, 26), Position = UDim2.fromOffset(308, 54),
+		BackgroundColor3 = Theme.accent
+	}, function()
+		local _, fPct = ParseRapPercent(tradePctBox.Text)
+		if fPct then
+			SellerState.tradeRapPercent = fPct
+			tradePctBox.Text = fPct
+			for k, it in pairs(SellerState.items) do
+				if it.fromTrade then
+					it.rapPercent = fPct
+					SellerState.lockedPrices[k] = nil
+				end
+			end
+			SaveSellerNow(true)
+			pcall(RebuildSellList)
+			uidStatusLbl.Text = "Процент с трейда сохранён: " .. fPct
+		else
+			uidStatusLbl.Text = "Неверный % RAP (пример: 110% или +10%)"
+		end
+	end)
+
+	Btn(pTrade, "Автоприём друзей: " .. (SellerState.acceptFriends and "ON" or "OFF"), {
+		Size = UDim2.fromOffset(190, 26), Position = UDim2.fromOffset(360, 54),
 		BackgroundColor3 = SellerState.acceptFriends and Theme.accent or Theme.card2
 	}, function(b)
 		SellerState.acceptFriends = not SellerState.acceptFriends
