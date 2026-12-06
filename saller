@@ -1,12 +1,13 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER v1.6 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
 -- ============================================================================
-local SCRIPT_VERSION = "v1.6 Seller"
+local SCRIPT_VERSION = "v1.7 Seller"
 local PLAZA_PLACE_ID = 15502339080
 local SCAN_INTERVAL = 1.5
 local MAX_SELLER_LOG = 250
 local MIN_FREE_SLOTS_TARGET = 4
-local RELOCATE_BELOW_SLOTS = 2
+local MIN_ONLINE_PLAYERS = 5
+local RELOCATE_BELOW_SLOTS = MIN_FREE_SLOTS_TARGET
 local TRADE_BATCH_BUYS = 20
 local TRADE_PROFIT_THRESHOLD = 10000000
 
@@ -401,6 +402,8 @@ local function DefaultSellerState()
 		autoOpenBooth = true,
 		minFreeSlots = MIN_FREE_SLOTS_TARGET,
 		relocateBelowSlots = RELOCATE_BELOW_SLOTS,
+		minOnlinePlayers = MIN_ONLINE_PLAYERS,
+		acceptFriends = true,
 		trustedUserIds = {},
 		categories = catDefaults,
 		petSubrules = petSub,
@@ -421,8 +424,10 @@ local function LoadSellerState()
 	if type(raw.paused) == "boolean" then d.paused = raw.paused end
 	if type(raw.autoJoinPlaza) == "boolean" then d.autoJoinPlaza = raw.autoJoinPlaza end
 	if type(raw.autoOpenBooth) == "boolean" then d.autoOpenBooth = raw.autoOpenBooth end
-	if type(raw.minFreeSlots) == "number" then d.minFreeSlots = math.max(2, math.floor(raw.minFreeSlots)) end
+	if type(raw.minFreeSlots) == "number" then d.minFreeSlots = math.max(MIN_FREE_SLOTS_TARGET, math.floor(raw.minFreeSlots)) end
 	if type(raw.relocateBelowSlots) == "number" then d.relocateBelowSlots = math.max(1, math.floor(raw.relocateBelowSlots)) end
+	if type(raw.minOnlinePlayers) == "number" then d.minOnlinePlayers = math.max(MIN_ONLINE_PLAYERS, math.floor(raw.minOnlinePlayers)) end
+	if type(raw.acceptFriends) == "boolean" then d.acceptFriends = raw.acceptFriends end
 
 	if type(raw.trustedUserIds) == "table" then
 		for uidKey, allowed in pairs(raw.trustedUserIds) do
@@ -591,14 +596,20 @@ local function HttpGetRaw(url)
 	return nil
 end
 
+local function EstimateCurrentPlayerCount()
+	local ok, players = pcall(function() return Players:GetPlayers() end)
+	return ok and type(players) == "table" and #players or 0
+end
+
 local function EstimateCurrentFreeSlots()
 	local maxPl = tonumber(Players.MaxPlayers) or 40
-	local curPl = #Players:GetPlayers()
+	local curPl = EstimateCurrentPlayerCount()
 	return math.max(0, maxPl - curPl)
 end
 
-local function PickServerWithFreeSlots(minFree)
+local function PickServerWithFreeSlots(minFree, minOnline)
 	local reqFree = tonumber(minFree) or MIN_FREE_SLOTS_TARGET
+	local reqOnline = tonumber(minOnline) or MIN_ONLINE_PLAYERS
 	local pool = {}
 
 	for _, order in ipairs({ "Asc", "Desc" }) do
@@ -620,7 +631,7 @@ local function PickServerWithFreeSlots(minFree)
 					local playing = tonumber(srv.playing) or 0
 					local maxPlayers = tonumber(srv.maxPlayers) or 40
 					local free = maxPlayers - playing
-					if free >= reqFree and playing > 0 then
+					if free >= reqFree and playing >= reqOnline then
 						pool[#pool + 1] = { id = srv.id, free = free, playing = playing }
 					end
 				end
@@ -645,23 +656,40 @@ end
 local function TeleportToSuitablePlaza(reason)
 	if Hopping or not Alive then return false end
 	Hopping = true
-	SetStatus(reason or "Поиск сервера Trading Plaza (4+ слотов)...")
+	SetStatus(reason or "Поиск Trading Plaza (5+ игроков, 4+ свободных слота)...")
 	QueueSellerOnTeleport()
 
-	local target = PickServerWithFreeSlots(SellerState.minFreeSlots)
+	local target = PickServerWithFreeSlots(SellerState.minFreeSlots, SellerState.minOnlinePlayers)
 	local lp = LocalPlayer or Players.LocalPlayer
 	if target and lp then
 		SellerState.stats.relocated = (SellerState.stats.relocated or 0) + 1
-		PushLog("HOP", string.format("%s -> сервер (%d свободно)", tostring(reason or "Переход в Plaza"), target.free))
-		local okTp = pcall(function()
+		PushLog("HOP", string.format("%s -> сервер (%d игроков / %d свободных)", tostring(reason or "Переход в Plaza"), target.playing, target.free))
+		local okTp, tpErr = pcall(function()
 			TeleportService:TeleportToPlaceInstance(PLAZA_PLACE_ID, target.id, lp)
 		end)
 		if not okTp then
-			pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
+			PushLog("HOP-ERROR", "TeleportToPlaceInstance: " .. tostring(tpErr))
+			if game.PlaceId ~= PLAZA_PLACE_ID then
+				pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
+			else
+				Hopping = false
+				SetStatus("Не удалось перейти на выбранный сервер; остаюсь и повторю попытку")
+				return false
+			end
 		end
-	elseif lp then
-		PushLog("HOP", "Прямой телепорт в Trading Plaza")
+	elseif lp and game.PlaceId ~= PLAZA_PLACE_ID then
+		-- Первый вход в Plaza: запасной переход по PlaceId допустим,
+		-- но при переезде внутри Plaza не уходим на случайный сервер.
+		PushLog("HOP", "Подходящий сервер не найден; выполняю первичный вход в Trading Plaza")
 		pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
+	else
+		PushLog("HOP-WAIT", "Не найден сервер с нужными параметрами (5+ игроков, 4+ свободных слота)")
+		SetStatus("Подходящий сервер пока не найден; повторный поиск через 10 секунд")
+		task.delay(10, function()
+			Hopping = false
+			pcall(RefreshUI)
+		end)
+		return false
 	end
 
 	task.delay(8, function()
@@ -684,9 +712,14 @@ local function EnsureInValidPlazaServer()
 	end
 
 	local freeNow = EstimateCurrentFreeSlots()
-	local minBeforeMove = tonumber(SellerState.relocateBelowSlots) or RELOCATE_BELOW_SLOTS
-	if freeNow < minBeforeMove then
-		TeleportToSuitablePlaza(string.format("Мало слотов (%d < %d) -> переезд", freeNow, minBeforeMove))
+	local playerNow = EstimateCurrentPlayerCount()
+	local minBeforeMove = tonumber(SellerState.minFreeSlots) or MIN_FREE_SLOTS_TARGET
+	local minPlayers = tonumber(SellerState.minOnlinePlayers) or MIN_ONLINE_PLAYERS
+	if playerNow < minPlayers or freeNow < minBeforeMove then
+		TeleportToSuitablePlaza(string.format(
+			"Неподходящий сервер (%d/%d игроков, %d/%d слотов) -> переезд",
+			playerNow, minPlayers, freeNow, minBeforeMove
+		))
 		return false
 	end
 
@@ -710,6 +743,14 @@ local BoothCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("BoothCmds"
 local RAPCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("RAPCmds"))
 local SaveMod = SafeRequire(ClientLib and ClientLib:FindFirstChild("Save"))
 local TradingCmds = SafeRequire(ClientLib and (ClientLib:FindFirstChild("TradingCmds") or ClientLib:FindFirstChild("TradeCmds")))
+
+-- ВАЖНО: ни в sniper (28).txt, ни в исходном Seller нет подтверждённого
+-- контракта входящего Trade remote / аргументов Accept+Confirm.
+-- Поэтому не перебираем все функции/ремоуты с похожими именами.
+-- При наличии точного API подключите его через env.PS99_TRADE_ADAPTER:
+-- { ParseIncoming = function(remote, ...) return senderOrPayload, userId end,
+--   AcceptAndConfirm = function(senderOrPayload, userId) return true end }
+local TradeAdapter = type(env.PS99_TRADE_ADAPTER) == "table" and env.PS99_TRADE_ADAPTER or {}
 
 local function FindRemoteByPatterns(patterns)
 	if not Network then return {} end
@@ -831,27 +872,62 @@ local function HasOwnBooth()
 	return false
 end
 
-local function InvokeClaimRemotesFromEnv(boothModel, boothId)
-	if type(getgc) ~= "function" then return false end
-	local okGc, gcList = pcall(getgc, true)
-	if not okGc or type(gcList) ~= "table" then return false end
+local function GetPromptPosition(prompt)
+	if not prompt or not prompt.Parent then return nil end
+	local parent = prompt.Parent
+	if parent:IsA("Attachment") then
+		return parent.WorldPosition
+	elseif parent:IsA("BasePart") then
+		return parent.Position
+	elseif parent:IsA("Model") then
+		local ok, cf = pcall(function() return parent:GetPivot() end)
+		if ok and typeof(cf) == "CFrame" then return cf.Position end
+	end
+	return nil
+end
 
-	for _, obj in ipairs(gcList) do
-		if typeof(obj) == "Instance" and (obj:IsA("RemoteFunction") or obj:IsA("RemoteEvent")) then
-			local low = obj.Name:lower()
-			if low:find("booth") and (low:find("claim") or low:find("rent") or low:find("request") or low:find("open") or low:find("setup")) then
-				for _, argSet in ipairs({ { boothId }, { tonumber(boothId) }, { boothModel }, {} }) do
-					if argSet[1] ~= nil or #argSet == 0 then
-						FireOrInvoke(obj, table.unpack(argSet))
-						task.wait(0.2)
-						if HasOwnBooth() then
-							return true, obj.Name
-						end
-					end
+local function MoveToInteractionPoint(hrp, worldPos)
+	if not hrp or typeof(worldPos) ~= "Vector3" then return false end
+	local direction = hrp.Position - worldPos
+	if direction.Magnitude < 0.1 then direction = Vector3.new(0, 0, 1) end
+	local target = worldPos + direction.Unit * 2.5 + Vector3.new(0, 1.5, 0)
+	local ok = pcall(function() hrp.CFrame = CFrame.new(target, worldPos) end)
+	return ok
+end
+
+local function TryInteractWithBooth(booth, hrp)
+	if not booth or not hrp then return false end
+
+	-- Предпочитаем реальный интерактивный prompt стенда.
+	for _, desc in ipairs(booth:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			local pos = GetPromptPosition(desc)
+			if pos then MoveToInteractionPoint(hrp, pos) end
+			task.wait(0.25)
+			if type(fireproximityprompt) == "function" then
+				local ok = pcall(fireproximityprompt, desc)
+				if ok then
+					task.wait(0.65)
+					if HasOwnBooth() then return true, "ProximityPrompt" end
 				end
 			end
 		end
 	end
+
+	-- Резервный вариант для стендов с ClickDetector.
+	for _, desc in ipairs(booth:GetDescendants()) do
+		if desc:IsA("ClickDetector") and type(fireclickdetector) == "function" then
+			local part = desc.Parent
+			if part and part:IsA("BasePart") then MoveToInteractionPoint(hrp, part.Position) end
+			task.wait(0.25)
+			local ok = pcall(fireclickdetector, desc)
+			if ok then
+				task.wait(0.65)
+				if HasOwnBooth() then return true, "ClickDetector" end
+			end
+		end
+	end
+
 	return false
 end
 
@@ -864,76 +940,33 @@ local function EnsureBoothOpen()
 	local lp = LocalPlayer or Players.LocalPlayer
 	local char = lp and lp.Character
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	if not hrp then return false end
-
-	SetStatus("Автоустановка стенда...")
-
-	-- 1. Вызовы всех подходящих функций в BoothCmds
-	if type(BoothCmds) == "table" then
-		for fnName, fn in pairs(BoothCmds) do
-			if type(fn) == "function" then
-				local low = tostring(fnName):lower()
-				if low:find("claim") or low:find("rent") or low:find("open") or low:find("booth") then
-					pcall(fn, BoothCmds)
-					pcall(fn)
-					task.wait(0.25)
-					if HasOwnBooth() then
-						PushLog("BOOTH", "Стенд открыт через BoothCmds." .. tostring(fnName))
-						return true
-					end
-				end
-			end
-		end
+	if not hrp then
+		SetStatus("Ожидание персонажа для установки стенда...")
+		return false
 	end
 
-	-- 2. Поиск свободного стенда, телепорт к нему, вызов remotes и ProximityPrompt / ClickDetector
+	SetStatus("Ищу свободный стенд и активирую его...")
 	local folder = GetBoothsContainer()
-	if folder then
-		for _, b in ipairs(folder:GetChildren()) do
-			if IsBoothFree(b) then
-				local okPivot, cf = pcall(function() return b:GetPivot() end)
-				if okPivot and typeof(cf) == "CFrame" then
-					local standPos = cf.Position + cf.LookVector * 4.2 + Vector3.new(0, 2.5, 0)
-					hrp.CFrame = CFrame.new(standPos, cf.Position)
-					task.wait(0.3)
-				end
+	if not folder then
+		SetStatus("Папка Booths ещё не загружена; повторю попытку")
+		return false
+	end
 
-				local boothId = b:GetAttribute("BoothId") or b:GetAttribute("Id") or b:GetAttribute("Index") or tonumber(b.Name) or b.Name
-				local okRem, remName = InvokeClaimRemotesFromEnv(b, boothId)
-				if okRem then
-					PushLog("BOOTH", "Стенд открыт через remote " .. tostring(remName))
-					return true
-				end
-
-				if type(fireproximityprompt) == "function" then
-					for _, d in ipairs(b:GetDescendants()) do
-						if d:IsA("ProximityPrompt") and d.Enabled then
-							pcall(fireproximityprompt, d)
-							task.wait(0.3)
-							if HasOwnBooth() then
-								PushLog("BOOTH", "Стенд открыт через ProximityPrompt")
-								return true
-							end
-						end
-					end
-				end
-
-				if type(fireclickdetector) == "function" then
-					for _, d in ipairs(b:GetDescendants()) do
-						if d:IsA("ClickDetector") then
-							pcall(fireclickdetector, d)
-							task.wait(0.3)
-							if HasOwnBooth() then
-								PushLog("BOOTH", "Стенд открыт через ClickDetector")
-								return true
-							end
-						end
-					end
-				end
+	for _, booth in ipairs(folder:GetChildren()) do
+		if IsBoothFree(booth) then
+			local ok, interacted, method = pcall(TryInteractWithBooth, booth, hrp)
+			if ok and interacted and HasOwnBooth() then
+				PushLog("BOOTH", "Стенд подтверждён игрой через " .. tostring(method))
+				return true
+			end
+			if HasOwnBooth() then
+				PushLog("BOOTH", "Стенд найден и подтверждён по владельцу")
+				return true
 			end
 		end
 	end
 
+	SetStatus("Свободный стенд не найден/не подтвердился; повтор через паузу")
 	return HasOwnBooth()
 end
 
@@ -1056,119 +1089,166 @@ local function ExtractSenderUserId(sender)
 		return sender.UserId
 	elseif type(sender) == "table" then
 		local pl = rawget(sender, "Player") or rawget(sender, "Sender") or rawget(sender, "User") or rawget(sender, "From") or rawget(sender, "Target")
-		if typeof(pl) == "Instance" and pl:IsA("Player") then
-			return pl.UserId
-		end
+		if typeof(pl) == "Instance" and pl:IsA("Player") then return pl.UserId end
 		local directId = rawget(sender, "UserId") or rawget(sender, "userId") or rawget(sender, "PlayerId") or rawget(sender, "SenderId") or rawget(sender, "Id")
-		if directId ~= nil then
-			return tonumber(tostring(directId):match("%d+"))
-		end
+		if directId ~= nil then return tonumber(tostring(directId):match("%d+")) end
 	end
 	return nil
 end
 
-local function AcceptAndConfirmTradeWith(sender, uid)
-	local senderPl = (typeof(sender) == "Instance" and sender:IsA("Player") and sender) or Players:GetPlayerByUserId(uid)
-	local argList = {}
-	if senderPl then argList[#argList + 1] = senderPl end
-	if uid then argList[#argList + 1] = uid end
-	if type(sender) == "table" then argList[#argList + 1] = sender end
-
-	-- 1. Вызов функций TradingCmds если модуль доступен
-	if type(TradingCmds) == "table" then
-		for fnName, fn in pairs(TradingCmds) do
-			if type(fn) == "function" then
-				local low = tostring(fnName):lower()
-				if low:find("accept") or low:find("confirm") or low:find("ready") then
-					for _, a in ipairs(argList) do
-						pcall(fn, TradingCmds, a)
-						pcall(fn, a)
-					end
-					pcall(fn, TradingCmds)
-					pcall(fn)
-				end
-			end
-		end
+local function IsTrustedTradeSender(uid)
+	uid = tonumber(uid)
+	if not uid or uid <= 0 then return false, "invalid" end
+	if SellerState.trustedUserIds[tostring(math.floor(uid))] == true then
+		return true, "UserId"
 	end
-
-	-- 2. Вызов remotes в ReplicatedStorage.Network связанных с accept / confirm / ready
-	if Network then
-		for _, inst in ipairs(Network:GetDescendants()) do
-			if inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent") then
-				local low = inst.Name:lower()
-				if (low:find("trade") or low:find("trading")) and (low:find("accept") or low:find("confirm") or low:find("ready")) then
-					for _, a in ipairs(argList) do
-						FireOrInvoke(inst, a)
-					end
-					FireOrInvoke(inst)
-				end
-			end
-		end
+	if SellerState.acceptFriends == true and LocalPlayer then
+		local ok, isFriend = pcall(function()
+			return LocalPlayer:IsFriendsWith(math.floor(uid))
+		end)
+		if ok and isFriend == true then return true, "friend" end
 	end
+	return false, "not trusted"
 end
 
-local function HandleIncomingTrade(sender)
+local function CaptureInventorySnapshot()
+	local snapshot = {}
+	if not SaveMod or type(SaveMod.Get) ~= "function" then return snapshot end
+	local ok, saveData = pcall(SaveMod.Get)
+	local inv = ok and type(saveData) == "table" and saveData.Inventory or nil
+	if type(inv) ~= "table" then return snapshot end
+	for rawCat, itemsByUid in pairs(inv) do
+		if type(itemsByUid) == "table" then
+			for uid, itemData in pairs(itemsByUid) do
+				if type(itemData) == "table" then
+					snapshot[tostring(uid)] = {
+						name = tostring(itemData.id or itemData.Name or ""),
+						category = NormalizeCategory(rawCat, itemData.id or itemData.Name),
+						amount = math.max(1, math.floor(tonumber(itemData._am or itemData.Amount) or 1)),
+					}
+				end
+			end
+		end
+	end
+	return snapshot
+end
+
+local function MarkInventoryDelta(beforeSnapshot)
+	local afterSnapshot = CaptureInventorySnapshot()
+	local addedCount, addedNames = 0, {}
+	for uid, after in pairs(afterSnapshot) do
+		local before = beforeSnapshot[uid]
+		local isNew = before == nil
+		local increased = before and after.amount > (before.amount or 0)
+		if (isNew or increased) and after.name ~= "" then
+			AllowItemForSale(after.name, after.category, true)
+			addedCount += 1
+			addedNames[after.name] = true
+		end
+	end
+	if addedCount > 0 then
+		SaveSellerNow()
+		pcall(RebuildSellList)
+	end
+	local names = {}
+	for name in pairs(addedNames) do names[#names + 1] = name end
+	table.sort(names)
+	return addedCount, names
+end
+
+local PendingTradeByUser = {}
+local function HandleIncomingTrade(sender, explicitUid)
 	if not Alive or SellerState.paused then return end
-	local uid = ExtractSenderUserId(sender)
-	if not uid or SellerState.trustedUserIds[tostring(uid)] ~= true then
-		slog("Игнорирован запрос трейда от чужого UserId:", tostring(uid or sender))
+	local uid = tonumber(explicitUid) or ExtractSenderUserId(sender)
+	local allowed, trustReason = IsTrustedTradeSender(uid)
+	if not allowed then
+		PushLog("TRADE-IGNORE", "Запрос от неизвестного UserId: " .. tostring(uid or sender))
 		return
 	end
 
-	SellerState.stats.tradedIn = (SellerState.stats.tradedIn or 0) + 1
-	PushLog("TRADE", "Принят и подтверждён трейд от доверенного UserId: " .. tostring(uid))
+	if PendingTradeByUser[tostring(uid)] and (os.clock() - PendingTradeByUser[tostring(uid)]) < 8 then
+		return
+	end
+	PendingTradeByUser[tostring(uid)] = os.clock()
 
-	AcceptAndConfirmTradeWith(sender, uid)
-	task.wait(0.5)
-	AcceptAndConfirmTradeWith(sender, uid)
+	-- Без явно заданного адаптера не вызываем наугад все функции TradingCmds/Network.
+	-- Это предотвращает случайное срабатывание постороннего remote.
+	if type(TradeAdapter.AcceptAndConfirm) ~= "function" then
+		PushLog("TRADE-WAIT", "Доверенный отправитель " .. tostring(uid) .. "; TradeAdapter не подключён — автоприём не запускался")
+		SetStatus("Трейд API не подключён: нужен точный Accept/Confirm вызов")
+		return
+	end
 
-	task.delay(1.2, function()
-		if not Alive or not SaveMod or type(SaveMod.Get) ~= "function" then return end
-		local ok, saveData = pcall(SaveMod.Get)
-		local inv = ok and type(saveData) == "table" and saveData.Inventory or nil
-		if type(inv) == "table" then
-			local added = false
-			for rawCat, itemsByUid in pairs(inv) do
-				if type(itemsByUid) == "table" then
-					for _, itemData in pairs(itemsByUid) do
-						if type(itemData) == "table" and (itemData.id or itemData.Name) then
-							local itemName = tostring(itemData.id or itemData.Name)
-							local cat = NormalizeCategory(rawCat, itemName)
-							if AllowItemForSale(itemName, cat, true) then
-								added = true
-							end
-						end
-					end
-				end
-			end
-			if added then
-				SaveSellerNow()
-				pcall(RebuildSellList)
-			end
+	task.spawn(function()
+		local beforeSnapshot = CaptureInventorySnapshot()
+		local ok, accepted, details = pcall(function()
+			return TradeAdapter.AcceptAndConfirm(sender, uid)
+		end)
+		if not ok or accepted ~= true then
+			PushLog("TRADE-FAIL", "Не удалось завершить трейд от " .. tostring(uid) .. ": " .. tostring(details or accepted))
+			PendingTradeByUser[tostring(uid)] = nil
+			return
 		end
+
+		-- Give the server time to replicate the final inventory, then process only deltas.
+		task.wait(1.25)
+		local addedCount, names = MarkInventoryDelta(beforeSnapshot)
+		SellerState.stats.tradedIn = (SellerState.stats.tradedIn or 0) + 1
+		SaveSellerNow()
+		if addedCount > 0 then
+			PushLog("TRADE", string.format("Трейд завершён от %s (%s); новых/увеличенных предметов: %d | %s", tostring(uid), trustReason, addedCount, table.concat(names, ", ")))
+		else
+			PushLog("TRADE", string.format("Трейд завершён от %s (%s), изменения инвентаря не обнаружены", tostring(uid), trustReason))
+		end
+		PendingTradeByUser[tostring(uid)] = nil
 	end)
 end
 
-if Network then
+local function BindIncomingTradeEvents()
+	if type(TradeAdapter.BindIncoming) == "function" then
+		local ok, err = pcall(function()
+			TradeAdapter.BindIncoming(function(sender, uid)
+				HandleIncomingTrade(sender, uid)
+			end)
+		end)
+		if ok then
+			PushLog("TRADE", "Входящий trade event привязан через TradeAdapter")
+			return
+		else
+			PushLog("TRADE-ERROR", "TradeAdapter.BindIncoming: " .. tostring(err))
+		end
+	end
+
+	if not Network then return end
 	for _, inst in ipairs(Network:GetDescendants()) do
 		if inst:IsA("RemoteEvent") then
 			local low = inst.Name:lower()
-			if low:find("trade") or low:find("trading") then
-				if low:find("request") or low:find("invite") or low:find("send") or low:find("incoming") or low:find("state") then
-					Track(inst.OnClientEvent:Connect(function(a1, a2, a3)
-						for _, cand in ipairs({ a1, a2, a3 }) do
-							if ExtractSenderUserId(cand) then
-								HandleIncomingTrade(cand)
-								return
-							end
+			if (low:find("trade") or low:find("trading")) and
+				(low:find("request") or low:find("invite") or low:find("incoming") or low:find("state")) then
+				Track(inst.OnClientEvent:Connect(function(a1, a2, a3)
+					if type(TradeAdapter.ParseIncoming) == "function" then
+						local ok, sender, uid = pcall(TradeAdapter.ParseIncoming, inst, a1, a2, a3)
+						if ok and (uid or ExtractSenderUserId(sender)) then
+							HandleIncomingTrade(sender, uid)
+							return
 						end
-						if a1 ~= nil then HandleIncomingTrade(a1) end
-					end))
-				end
+					end
+					local candidates = { [1] = a1, [2] = a2, [3] = a3 }
+					for candidateIndex = 1, 3 do
+						local candidate = candidates[candidateIndex]
+						local foundUid = ExtractSenderUserId(candidate)
+						if foundUid then
+							HandleIncomingTrade(candidate, foundUid)
+							return
+						end
+					end
+				end))
 			end
 		end
 	end
 end
+
+BindIncomingTradeEvents()
 
 -- ============================================================================
 -- ПРАВИЛА ЦЕН ДЛЯ КАТЕГОРИЙ, ПОДРАЗДЕЛОВ PET И ВЫБРАННЫХ ПРЕДМЕТОВ
@@ -1486,7 +1566,7 @@ local function BuildUI()
 
 	for _, t in ipairs({
 		{ "Главная", "Home" }, { "Категории и Pet", "Cats" },
-		{ "Каталог и список", "Market" }, { "Трейды (UserId)", "Trade" }, { "Лог", "Log" }
+		{ "Каталог и список", "Market" }, { "Трейды (ID/друзья)", "Trade" }, { "Лог", "Log" }
 	}) do
 		Btn(tabBar, t[1], { Size = UDim2.fromOffset(142, 30) }, function() ShowPage(t[2]) end)
 	end
@@ -1519,8 +1599,8 @@ local function BuildUI()
 		task.spawn(ProcessSellingCycle)
 	end)
 
-	Btn(actRow, "📡 В Plaza (4+ слота)", { Size = UDim2.fromOffset(165, 28), BackgroundColor3 = Theme.orange }, function()
-		task.spawn(function() TeleportToSuitablePlaza("Ручной переход в Plaza (4+ слотов)") end)
+	Btn(actRow, "📡 Plaza (5+ онлайн / 4+ слота)", { Size = UDim2.fromOffset(165, 28), BackgroundColor3 = Theme.orange }, function()
+		task.spawn(function() TeleportToSuitablePlaza("Ручной переход в Plaza (5+ онлайн / 4+ слота)") end)
 	end)
 
 	local autoRow = New("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 }, homeCard)
@@ -1747,8 +1827,18 @@ local function BuildUI()
 		end
 	end)
 
+	local friendBtn = Btn(pTrade, "Автоприём друзей: " .. (SellerState.acceptFriends and "ON" or "OFF"), {
+		Size = UDim2.fromOffset(220, 26), Position = UDim2.fromOffset(0, 54),
+		BackgroundColor3 = SellerState.acceptFriends and Theme.accent or Theme.card2
+	}, function(b)
+		SellerState.acceptFriends = not SellerState.acceptFriends
+		b.Text = "Автоприём друзей: " .. (SellerState.acceptFriends and "ON" or "OFF")
+		b.BackgroundColor3 = SellerState.acceptFriends and Theme.accent or Theme.card2
+		SaveSellerNow()
+	end)
+
 	local trustScroll = New("ScrollingFrame", {
-		Position = UDim2.fromOffset(0, 54), Size = UDim2.new(1, 0, 1, -54),
+		Position = UDim2.fromOffset(0, 86), Size = UDim2.new(1, 0, 1, -86),
 		BackgroundTransparency = 1, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
 	}, pTrade)
 	New("UIListLayout", { Padding = UDim.new(0, 4) }, trustScroll)
@@ -1799,9 +1889,10 @@ local function BuildUI()
 			local s = SellerState.stats
 			statLbl.Text = string.format("Трейдов принято: %d  |  Выставлено: %d  |  Перевыставлено: %d  |  Переездов: %d",
 				s.tradedIn or 0, s.listed or 0, s.relisted or 0, s.relocated or 0)
-			slotLbl.Text = string.format("Мир: %s | Свободно слотов: %d (уход при < %d, цель %d+)",
+			slotLbl.Text = string.format("Мир: %s | Игроков: %d | Свободно слотов: %d (цель: %d+ онлайн / %d+ слота)",
 				game.PlaceId == PLAZA_PLACE_ID and "Trading Plaza" or tostring(game.PlaceId),
-				EstimateCurrentFreeSlots(), SellerState.relocateBelowSlots or RELOCATE_BELOW_SLOTS, SellerState.minFreeSlots or MIN_FREE_SLOTS_TARGET)
+				EstimateCurrentPlayerCount(), EstimateCurrentFreeSlots(),
+				SellerState.minOnlinePlayers or MIN_ONLINE_PLAYERS, SellerState.minFreeSlots or MIN_FREE_SLOTS_TARGET)
 		end)
 	end
 
