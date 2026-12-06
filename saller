@@ -1,8 +1,8 @@
 -- ============================================================================
--- PS99 BOOTH SELLER v1.6 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
+-- PS99 BOOTH SELLER v1.8 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
 -- ============================================================================
-local SCRIPT_VERSION = "v1.6 Seller"
-local PLAZA_PLACE_ID = 15502339080
+local SCRIPT_VERSION = "v1.8 Seller"
+local PLAZA_PLACE_ID = 15502339080цй
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
 local MAX_SELLER_LOG = 250
@@ -11,8 +11,11 @@ local MIN_ONLINE_PLAYERS = 5
 local RELOCATE_BELOW_SLOTS = MIN_FREE_SLOTS_TARGET
 local TRADE_BATCH_BUYS = 20
 local TRADE_PROFIT_THRESHOLD = 10000000
-local TRADE_HOP_GRACE_SECONDS = 150
-local PREFERRED_BOTTOM_BOOTHS_COUNT = 10
+local TRADE_HOP_GRACE_SECONDS = 180
+
+-- Впиши сюда нужные ID стендов (например: { "17", "18", "19", "20", "25", "26" })
+-- Если список пустой — сам выберет стенды с дальних/нижних координат
+local PREFERRED_BOOTH_IDS = { "10", "11", "12", "13", "14", "15", "16", "17", "18" }
 
 local function ClearTable(tbl)
 	if type(tbl) ~= "table" then return end
@@ -770,7 +773,6 @@ local function EnsureInValidPlazaServer()
 
 	if TradeBusy then
 		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + TRADE_HOP_GRACE_SECONDS)
-		SetStatus("Идёт трейд — переезд отложен")
 		return true
 	end
 
@@ -799,7 +801,6 @@ local function EnsureInValidPlazaServer()
 					freeNow, minBeforeMove, TRADE_HOP_GRACE_SECONDS
 				))
 			end
-			SetStatus(string.format("Слотов %d/%d — ожидание трейда (%.0fs)", freeNow, minBeforeMove, math.max(0, LowSlotsHoldUntil - now)))
 			if now < LowSlotsHoldUntil then
 				return true
 			end
@@ -1007,20 +1008,32 @@ local function EnsureBoothOpen()
 	if (os.clock() - LastBoothTryAt) < 1.8 then return false end
 	LastBoothTryAt = os.clock()
 
-	SetStatus("Занимаю стенд (приоритет нижним/дальним рядам)...")
+	SetStatus("Занимаю стенд...")
 	local folder = GetBoothsContainer()
 	local freeCandidates = {}
+	local preferredSet = {}
+	for _, pid in ipairs(PREFERRED_BOOTH_IDS or {}) do
+		preferredSet[tostring(pid)] = true
+	end
+
 	if folder then
 		for idx, booth in ipairs(folder:GetChildren()) do
 			if IsBoothFree(booth) then
 				local _, claimStr = ExtractBoothNumber(booth, idx)
+				local idStr = tostring(claimStr)
 				local posScore = GetBoothPositionScore(booth, idx)
-				freeCandidates[#freeCandidates + 1] = { score = posScore, idx = idx, id = tostring(claimStr) }
+				freeCandidates[#freeCandidates + 1] = {
+					score = posScore,
+					idx = idx,
+					id = idStr,
+					preferred = preferredSet[idStr] == true,
+				}
 			end
 		end
 	end
 
 	table.sort(freeCandidates, function(a, b)
+		if a.preferred ~= b.preferred then return a.preferred end
 		if a.score == b.score then return a.idx > b.idx end
 		return a.score > b.score
 	end)
@@ -1036,7 +1049,7 @@ local function EnsureBoothOpen()
 			if ok then
 				task.wait(0.55)
 				if HasOwnBooth() then
-					PushLog("BOOTH", "Стенд #" .. tostring(claimId) .. " занят (нижний/дальний приоритет)")
+					PushLog("BOOTH", "Стенд #" .. tostring(claimId) .. " занят")
 					return true
 				end
 			end
@@ -1286,11 +1299,11 @@ local function ComputeListingPrice(itemName, category, itemData)
 end
 
 -- ============================================================================
--- СИСТЕМА ТРЕЙДОВ (ЖДЁТ 8 СЕК ОТ ДРУГА/USERID, ЕСЛИ ТИШИНА — КИДАЕТ САМ)
+-- СИСТЕМА ТРЕЙДОВ (ЖДЁТ 8 СЕК ОТ ДРУГА/USERID, БЕЗ СБРОСА HUD И БЕЗ РАННЕЙ ОТМЕНЫ)
 -- ============================================================================
 local TRADE_WAIT_FROM_TRUSTED_SECONDS = 8
-local TRADE_RETRY_COOLDOWN_SECONDS = 12
-local TRADE_FORCE_RESET_AFTER = 35
+local TRADE_RETRY_COOLDOWN_SECONDS = 15
+local TRADE_FORCE_RESET_AFTER = 120
 
 local ActiveTradeId = nil
 local ActivePartnerId = nil
@@ -1430,31 +1443,30 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	local sentConfirm = false
 	local lastAliveAt = 0
 
-	PushLog("TRADE", string.format("Ожидание снайпера и приём трейда с %s (id=%s)", tostring(partnerUid), tostring(ActiveTradeId or "?")))
+	PushLog("TRADE", string.format("Сессия трейда с %s (id=%s) — жду готовности партнёра", tostring(partnerUid), tostring(ActiveTradeId or "?")))
 
-	while Alive and not SellerState.paused and (os.clock() - startClock) < 90 do
+	while Alive and not SellerState.paused and (os.clock() - startClock) < 150 do
 		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + 15)
-		if ActiveTradeId and Remotes.TradeAlive and (os.clock() - lastAliveAt) >= 0.8 then
+		if ActiveTradeId and Remotes.TradeAlive and (os.clock() - lastAliveAt) >= 0.9 then
 			lastAliveAt = os.clock()
 			FireOrInvoke(Remotes.TradeAlive, ActiveTradeId, os.clock())
 		end
 
-		if ActiveTradeId and (PartnerReady or PartnerConfirmed or (os.clock() - startClock) >= 18) then
-			if not sentReady and Remotes.TradeSetReady then
-				sentReady = true
-				FireOrInvoke(Remotes.TradeSetReady, ActiveTradeId, true, 2)
-				task.wait(0.35)
-			end
-			if sentReady and not sentConfirm and (PartnerConfirmed or (os.clock() - startClock) >= 20) and Remotes.TradeSetConfirmed then
-				sentConfirm = true
-				FireOrInvoke(Remotes.TradeSetConfirmed, ActiveTradeId, true, 2)
-			end
+		if ActiveTradeId and PartnerReady and not sentReady and Remotes.TradeSetReady then
+			sentReady = true
+			FireOrInvoke(Remotes.TradeSetReady, ActiveTradeId, true, 2)
+			task.wait(0.35)
 		end
 
-		if sentConfirm and (os.clock() - startClock) >= 3 and ActiveTradeId == nil then
+		if ActiveTradeId and sentReady and PartnerConfirmed and not sentConfirm and Remotes.TradeSetConfirmed then
+			sentConfirm = true
+			FireOrInvoke(Remotes.TradeSetConfirmed, ActiveTradeId, true, 2)
+		end
+
+		if ActiveTradeId == nil and (sentConfirm or PartnerConfirmed or (os.clock() - startClock) > 4) then
 			break
 		end
-		task.wait(0.25)
+		task.wait(0.35)
 	end
 
 	task.wait(1.2)
@@ -1501,27 +1513,29 @@ local function BindTradingListeners()
 	for _, inst in ipairs(Network:GetDescendants()) do
 		if inst:IsA("RemoteEvent") then
 			local low = inst.Name:lower()
-			if low == "trading: request" or low == "trading: created" then
+			if low:find("trading: request", 1, true) or low:find("trading: created", 1, true) or low:find("trading_request", 1, true) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3)
 					HandleIncomingTradeEvent(a1, a2, a3)
 				end))
-			elseif low == "trading: set ready" then
+			elseif low:find("trading: set ready", 1, true) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3)
 					local uid = ExtractSenderUserId(a1) or ExtractSenderUserId(a2) or ExtractSenderUserId(a3)
 					if not uid or uid ~= LocalPlayer.UserId then
 						PartnerReady = true
 					end
 				end))
-			elseif low == "trading: set confirmed" then
+			elseif low:find("trading: set confirmed", 1, true) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3)
 					local uid = ExtractSenderUserId(a1) or ExtractSenderUserId(a2) or ExtractSenderUserId(a3)
 					if not uid or uid ~= LocalPlayer.UserId then
 						PartnerConfirmed = true
 					end
 				end))
-			elseif low == "trading: destroyed" or low == "trading: executing" then
+			elseif low:find("trading: destroyed", 1, true) or low:find("trading: executing", 1, true) then
 				Track(inst.OnClientEvent:Connect(function()
 					ActiveTradeId = nil
+					PartnerReady = false
+					PartnerConfirmed = false
 				end))
 			end
 		end
@@ -1532,25 +1546,9 @@ BindTradingListeners()
 
 local function ResetStuckTradeState(reason)
 	local hadActive = (ActiveTradeId ~= nil) or (TradeBusy == true)
-	if ActiveTradeId and Remotes.TradeDecline then
+	if hadActive and ActiveTradeId and Remotes.TradeDecline then
 		pcall(function() FireOrInvoke(Remotes.TradeDecline, ActiveTradeId) end)
 	end
-
-	pcall(function()
-		local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-		if pg then
-			for _, gui in ipairs(pg:GetChildren()) do
-				local low = gui.Name:lower()
-				if low:find("trade") then
-					for _, child in ipairs(gui:GetChildren()) do
-						if child:IsA("Frame") and child.Visible and (low:find("trade") or child.Name:lower():find("trade")) then
-							child.Visible = false
-						end
-					end
-				end
-			end
-		end
-	end)
 
 	ActiveTradeId = nil
 	ActivePartnerId = nil
@@ -1560,7 +1558,7 @@ local function ResetStuckTradeState(reason)
 	SyncSellerBridge()
 
 	if hadActive then
-		PushLog("TRADE-FIX", "Сброс зависшей сессии трейда (" .. tostring(reason or "recovery") .. ")")
+		PushLog("TRADE-FIX", "Сброс зависшей сессии трейда (" .. tostring(reason or "timeout") .. ")")
 	end
 end
 
@@ -1590,7 +1588,7 @@ local function RecoverMissingOrStuckTrade()
 	end
 
 	local lastIncomingAt = IncomingTradeSeenForPartner[tostring(trustedPl.UserId)] or 0
-	if TradeBusy or ActiveTradeId ~= nil or (now - lastIncomingAt) < 12 then
+	if TradeBusy or ActiveTradeId ~= nil or (now - lastIncomingAt) < 15 then
 		return
 	end
 
@@ -1599,7 +1597,7 @@ local function RecoverMissingOrStuckTrade()
 			LastTradeRecoverAt = now
 			if Remotes.TradeRequest then
 				PushLog("TRADE-WAIT", string.format(
-					"Ждал трейда от %s (%d) %.0fs — не дождался, кидаю трейд сам",
+					"Ждал трейда от %s (%d) %.0fs — кидаю запрос сам",
 					trustedPl.Name, trustedPl.UserId, now - TradeWatchStartedAt
 				))
 				local ok, res = FireOrInvoke(Remotes.TradeRequest, trustedPl)
@@ -1734,11 +1732,14 @@ local function ProcessSellingCycle()
 	SyncSellerBridge()
 	RecoverMissingOrStuckTrade()
 
+	if TradeBusy then
+		return
+	end
+
 	Busy = true
 	pcall(function()
 		local boothReady = EnsureBoothOpen()
 		if not boothReady then
-			SetStatus("Ожидание открытия стенда...")
 			return
 		end
 
@@ -1746,7 +1747,7 @@ local function ProcessSellingCycle()
 		local handledAny = false
 
 		for sKey, st in pairs(stacks) do
-			if not Alive or SellerState.paused then break end
+			if not Alive or SellerState.paused or TradeBusy then break end
 			local sellPrice, rap, cat = ComputeListingPrice(st.name, st.category, st.sampleData)
 			if sellPrice and sellPrice > 0 then
 				local prev = activeStacks[sKey]
