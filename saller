@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v2.7 Seller Fixed"
+local SCRIPT_VERSION = "v2.8 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -1898,6 +1898,188 @@ local function RecoverMissingOrStuckTrade()
 			end
 		end
 	end
+end
+
+-- ============================================================================
+-- ВЫСТАВЛЕНИЕ ЛОТОВ И РУЧНОЕ ОБНОВЛЕНИЕ RAP
+-- ============================================================================
+local activeStacks = {}
+
+local function InvokeRemoveListing(uid)
+	if not uid then return false end
+	if Remotes.RemoveListing then
+		local ok, res = FireOrInvoke(Remotes.RemoveListing, tostring(uid))
+		if ok and res ~= false then return true end
+	end
+	return false
+end
+
+local function InvokeCreateListing(uid, price, amount)
+	if not uid or not price or price <= 0 then return nil end
+	if Remotes.CreateListing then
+		local ok, res = FireOrInvoke(Remotes.CreateListing, tostring(uid), math.floor(price), math.max(1, math.floor(amount or 1)))
+		if ok and res ~= false then return res end
+	end
+	return nil
+end
+
+local function IsNonStackableItem(category, itemData)
+	local cat = NormalizeCategory(category)
+	if cat == "Pet" then return true end
+	local idStr = tostring((type(itemData) == "table" and (itemData.id or itemData.Name)) or ""):lower()
+	return idStr:find("huge", 1, true) or idStr:find("titanic", 1, true) or idStr:find("gargantuan", 1, true)
+end
+
+local function CollectInventoryStacks()
+	local stacks = {}
+	if not SaveMod or type(SaveMod.Get) ~= "function" then return stacks end
+	local ok, saveData = pcall(SaveMod.Get)
+	local inv = ok and type(saveData) == "table" and saveData.Inventory or nil
+	if type(inv) ~= "table" then return stacks end
+
+	for rawCat, itemsByUid in pairs(inv) do
+		if type(itemsByUid) == "table" then
+			for uid, itemData in pairs(itemsByUid) do
+				if type(itemData) == "table" then
+					local name = tostring(itemData.id or itemData.Name or "")
+					if name ~= "" then
+						local cat = NormalizeCategory(rawCat, name)
+						local uidStr = tostring(uid)
+						local amt = math.max(1, math.floor(tonumber(itemData._am or itemData.Amount) or 1))
+						if IsNonStackableItem(cat, itemData) then
+							local sKey = cat .. "::uid::" .. uidStr
+							stacks[sKey] = {
+								key = sKey, name = name, category = cat, totalAmount = 1,
+								firstUid = uid, sampleData = itemData, allowRelist = false,
+							}
+						else
+							local sKey = cat .. "::stack::" .. NormalizeName(name)
+							local entry = stacks[sKey]
+							if not entry then
+								entry = {
+									key = sKey, name = name, category = cat, totalAmount = 0,
+									firstUid = uid, sampleData = itemData, allowRelist = true,
+								}
+								stacks[sKey] = entry
+							end
+							entry.totalAmount += amt
+						end
+					end
+				end
+			end
+		end
+	end
+	return stacks
+end
+
+local function ManualRefreshRapAndRelist()
+	if Busy or not Alive then return end
+	Busy = true
+	pcall(function()
+		SetStatus("Ручное обновление RAP и перевыставка лотов...")
+		MarketSync:Refresh(true)
+		local stacks = CollectInventoryStacks()
+		local relistedCount = 0
+
+		for sKey, prev in pairs(activeStacks) do
+			local st = stacks[sKey]
+			if st then
+				local freshPrice, freshRap, cat = LockPriceForItem(st.name, st.category, st.sampleData, true)
+				if freshPrice and freshPrice > 0 then
+					InvokeRemoveListing(prev.uid)
+					task.wait(0.25)
+					local created = InvokeCreateListing(st.firstUid, freshPrice, st.totalAmount)
+					if created then
+						activeStacks[sKey] = {
+							uid = st.firstUid,
+							amount = st.totalAmount,
+							price = freshPrice,
+							name = st.name,
+							cat = cat,
+						}
+						relistedCount += 1
+						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
+						PushLog("MANUAL-RAP", string.format("%s x%d -> %s (RAP %s)", st.name, st.totalAmount, Suffix(freshPrice), Suffix(freshRap)))
+						task.wait(0.25)
+					end
+				end
+			end
+		end
+
+		SaveSellerNow(true)
+		SetStatus(string.format("Готово: обновлено и перевыставлено лотов: %d", relistedCount))
+	end)
+	Busy = false
+end
+
+local function ProcessSellingCycle()
+	if Busy or not Alive or Hopping or SellerState.paused then return end
+
+	if not EnsureInValidPlazaServer() then
+		return
+	end
+
+	SyncSellerBridge()
+	RecoverMissingOrStuckTrade()
+
+	if TradeBusy or IsTradeGuiVisible() then
+		return
+	end
+
+	Busy = true
+	pcall(function()
+		local boothReady = EnsureBoothOpen()
+		if not boothReady then
+			return
+		end
+
+		local stacks = CollectInventoryStacks()
+		local handledAny = false
+
+		for sKey, st in pairs(stacks) do
+			if not Alive or SellerState.paused or TradeBusy or IsTradeGuiVisible() then break end
+			local sellPrice, rap, cat = ComputeListingPrice(st.name, st.category, st.sampleData)
+			if sellPrice and sellPrice > 0 then
+				local prev = activeStacks[sKey]
+				local targetAmt = st.totalAmount
+
+				if prev and st.allowRelist and prev.amount ~= targetAmt then
+					handledAny = true
+					InvokeRemoveListing(prev.uid)
+					task.wait(0.35)
+					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
+					if created then
+						activeStacks[sKey] = { uid = st.firstUid, amount = targetAmt, price = sellPrice, name = st.name, cat = cat }
+						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
+						PushLog("RELIST", string.format("%s: %d -> %d шт по %s (RAP %s)", st.name, prev.amount, targetAmt, Suffix(sellPrice), Suffix(rap)))
+						task.wait(0.3)
+					end
+				elseif not prev then
+					handledAny = true
+					local created = InvokeCreateListing(st.firstUid, sellPrice, targetAmt)
+					if created then
+						activeStacks[sKey] = { uid = st.firstUid, amount = targetAmt, price = sellPrice, name = st.name, cat = cat }
+						SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
+						PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, targetAmt, Suffix(sellPrice), Suffix(rap)))
+						task.wait(0.3)
+					end
+				end
+			else
+				local prev = activeStacks[sKey]
+				if prev then
+					handledAny = true
+					InvokeRemoveListing(prev.uid)
+					activeStacks[sKey] = nil
+					PushLog("UNLIST", "Снят с продажи (исключён): " .. tostring(st.name))
+					task.wait(0.25)
+				end
+			end
+		end
+
+		if handledAny then SaveSellerNow(true) end
+		SetStatus(string.format("Seller активен | Стенд открыт | Свободно слотов: %d/%d", EstimateCurrentFreeSlots(), GetServerMaxPlayers()))
+	end)
+	Busy = false
 end
 
 -- ============================================================================
