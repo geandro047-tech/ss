@@ -1,7 +1,7 @@
 -- ============================================================================
--- PS99 BOOTH SELLER v2 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
+-- PS99 BOOTH SELLER v1.8 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
 -- ============================================================================
-local SCRIPT_VERSION = "v2 Seller"
+local SCRIPT_VERSION = "v1.8 Seller"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -666,8 +666,6 @@ local function HasTrustedOrFriendOnServer()
 	return false, nil
 end
 
--- Ищем полузабитые сервера (в Plaza до 50 игроков): сначала Desc (более заполненные),
--- где есть хотя бы minFree свободных слотов и не меньше minOnline игроков.
 local function PickSemiFullServer(minFree, minOnline)
 	local reqFree = tonumber(minFree) or MIN_FREE_SLOTS_TARGET
 	local reqOnline = tonumber(minOnline) or MIN_ONLINE_PLAYERS
@@ -988,7 +986,6 @@ local function ExtractBoothNumber(boothModel, idx)
 	return idx, tostring(idx)
 end
 
--- Преимущественно нижние 10 стендов (по убыванию номера/индекса), с откатом на любой свободный
 local function EnsureBoothOpen()
 	if not SellerState.autoOpenBooth then return HasOwnBooth() end
 	if HasOwnBooth() then return true end
@@ -1007,7 +1004,6 @@ local function EnsureBoothOpen()
 		end
 	end
 
-	-- Сортируем по убыванию: нижние стенды обычно имеют больший номер/индекс
 	table.sort(freeCandidates, function(a, b)
 		if a.num == b.num then return a.idx > b.idx end
 		return a.num > b.num
@@ -1509,6 +1505,104 @@ end
 BindTradingListeners()
 
 -- ============================================================================
+-- ОБХОД БАГА "ЗАВИСШИЙ / НЕ ПРИШЕДШИЙ ТРЕЙД ОТ СНАЙПЕРА"
+-- ============================================================================
+local TRADE_STUCK_RETRY_SECONDS = 12
+local TRADE_FORCE_RESET_AFTER = 35
+local LastTradeRecoverAt = 0
+local TradeWatchStartedAt = 0
+local TradeWatchPartnerId = nil
+
+local function FindTrustedPlayerOnServer()
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= LocalPlayer and pl.UserId then
+			local ok = IsTrustedTradeSender(pl.UserId)
+			if ok then
+				return pl
+			end
+		end
+	end
+	return nil
+end
+
+local function ResetStuckTradeState(reason)
+	local hadActive = (ActiveTradeId ~= nil) or (TradeBusy == true)
+	if ActiveTradeId and Remotes.TradeDecline then
+		pcall(function() FireOrInvoke(Remotes.TradeDecline, ActiveTradeId) end)
+	end
+
+	pcall(function()
+		local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pg then
+			for _, gui in ipairs(pg:GetChildren()) do
+				local low = gui.Name:lower()
+				if low:find("trade") then
+					for _, child in ipairs(gui:GetChildren()) do
+						if child:IsA("Frame") and child.Visible and (low:find("trade") or child.Name:lower():find("trade")) then
+							child.Visible = false
+						end
+					end
+				end
+			end
+		end
+	end)
+
+	ActiveTradeId = nil
+	ActivePartnerId = nil
+	PartnerReady = false
+	PartnerConfirmed = false
+	TradeBusy = false
+	SyncSellerBridge()
+
+	if hadActive then
+		PushLog("TRADE-FIX", "Сброс зависшей сессии трейда (" .. tostring(reason or "recovery") .. ")")
+	end
+end
+
+local function RecoverMissingOrStuckTrade()
+	if not Alive or SellerState.paused or Hopping then return end
+
+	local trustedPl = FindTrustedPlayerOnServer()
+	if not trustedPl then
+		TradeWatchStartedAt = 0
+		TradeWatchPartnerId = nil
+		return
+	end
+
+	local now = os.clock()
+	if TradeWatchPartnerId ~= trustedPl.UserId then
+		TradeWatchPartnerId = trustedPl.UserId
+		TradeWatchStartedAt = now
+	end
+
+	LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, now + TRADE_HOP_GRACE_SECONDS)
+
+	if TradeBusy and (now - TradeWatchStartedAt) >= TRADE_FORCE_RESET_AFTER then
+		ResetStuckTradeState("timeout")
+		TradeWatchStartedAt = now
+	end
+
+	if not TradeBusy and ActiveTradeId == nil and (now - TradeWatchStartedAt) >= TRADE_STUCK_RETRY_SECONDS then
+		if (now - LastTradeRecoverAt) >= TRADE_STUCK_RETRY_SECONDS then
+			LastTradeRecoverAt = now
+			ResetStuckTradeState("retry")
+
+			if Remotes.TradeRequest then
+				PushLog("TRADE-FIX", string.format(
+					"Трейд от снайпера %s (%d) не пришёл — отправляю запрос навстречу",
+					trustedPl.Name, trustedPl.UserId
+				))
+				local ok, res = FireOrInvoke(Remotes.TradeRequest, trustedPl)
+				local sid = ExtractTradeSessionId(res)
+				if ok then
+					task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, sid) end)
+				end
+			end
+		end
+	end
+end
+
+-- ============================================================================
 -- ВЫСТАВЛЕНИЕ ЛОТОВ И РУЧНОЕ ОБНОВЛЕНИЕ RAP
 -- ============================================================================
 local activeStacks = {}
@@ -1628,6 +1722,7 @@ local function ProcessSellingCycle()
 	end
 
 	SyncSellerBridge()
+	RecoverMissingOrStuckTrade()
 
 	Busy = true
 	pcall(function()
@@ -1669,7 +1764,6 @@ local function ProcessSellingCycle()
 					end
 				end
 			else
-				-- Если предмет отключён/исключён из продажи, снимаем с витрины, если он был выставлен
 				local prev = activeStacks[sKey]
 				if prev then
 					handledAny = true
