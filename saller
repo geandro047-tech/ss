@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v2.7 Seller Fixed"
+local SCRIPT_VERSION = "v2.8 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -1664,6 +1664,56 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	SyncSellerBridge()
 end
 
+local function ClickAcceptTradeButtonInGui()
+	local clicked = false
+	if not LocalPlayer then return false end
+	local okPg, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+	if not okPg or not pg then return false end
+
+	for _, desc in ipairs(pg:GetDescendants()) do
+		if desc == GuiRoot or (GuiRoot and desc:IsDescendantOf(GuiRoot)) then continue end
+		if desc:IsA("GuiButton") and desc.Visible then
+			local txt = tostring(desc.Text or ""):lower()
+			local nm = tostring(desc.Name or ""):lower()
+			if txt == "yes!" or txt == "yes" or txt == "accept" or nm == "yes" or nm:find("accept", 1, true) then
+				local anc = desc.Parent
+				local nearTrade = false
+				for _ = 1, 5 do
+					if not anc then break end
+					for _, sub in ipairs(anc:GetDescendants()) do
+						if sub:IsA("TextLabel") or sub:IsA("TextButton") then
+							local st = tostring(sub.Text or ""):lower()
+							if st:find("trade", 1, true) or st:find("accept", 1, true) then
+								nearTrade = true
+								break
+							end
+						end
+					end
+					if nearTrade then break end
+					anc = anc.Parent
+				end
+				if nearTrade then
+					if type(firesignal) == "function" then
+						pcall(firesignal, desc.MouseButton1Click)
+						pcall(firesignal, desc.Activated)
+						clicked = true
+					end
+					if type(getconnections) == "function" then
+						local okC, conns = pcall(getconnections, desc.MouseButton1Click)
+						if okC and type(conns) == "table" then
+							for _, c in ipairs(conns) do
+								if type(c.Fire) == "function" then pcall(function() c:Fire() end) end
+							end
+							clicked = true
+						end
+					end
+				end
+			end
+		end
+	end
+	return clicked
+end
+
 local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 	local pl = nil
 	if senderUid then
@@ -1675,7 +1725,7 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 		end
 	end
 	if TradingCmds then
-		for _, fnName in ipairs({ "Accept", "AcceptRequest", "Join", "Open", "Respond" }) do
+		for _, fnName in ipairs({ "Accept", "AcceptRequest", "Join", "Open", "Respond", "SetAccepted" }) do
 			local fn = rawget(TradingCmds, fnName)
 			if type(fn) == "function" then
 				if pl then
@@ -1710,7 +1760,7 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 		for _, inst in ipairs(Network:GetDescendants()) do
 			if (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")) then
 				local low = inst.Name:lower()
-				if low:find("trading", 1, true) and (low:find("accept", 1, true) or low:find("incoming", 1, true) or low:find("respond", 1, true)) then
+				if low:find("trading", 1, true) and (low:find("accept", 1, true) or low:find("incoming", 1, true) or low:find("respond", 1, true) or low:find("request", 1, true)) then
 					if sessionId ~= nil then
 						FireOrInvoke(inst, sessionId, true)
 						FireOrInvoke(inst, sessionId)
@@ -1718,12 +1768,14 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 					if pl then
 						FireOrInvoke(inst, pl, true)
 						FireOrInvoke(inst, pl)
+						FireOrInvoke(inst, pl.UserId, true)
 						FireOrInvoke(inst, pl.UserId)
 					end
 				end
 			end
 		end
 	end
+	ClickAcceptTradeButtonInGui()
 end
 
 local function SendFallbackTradeRequestToPlayer(pl)
