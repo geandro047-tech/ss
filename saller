@@ -9,18 +9,18 @@ local VirtualInputManager = pcall(function() return game:GetService("VirtualInpu
 local LocalPlayer = Players.LocalPlayer
 local env = (type(getgenv) == "function" and getgenv()) or _G
 
-local SCRIPT_VERSION = "v2.1 Seller (Fixed)"
+local SCRIPT_VERSION = "v2.1 Seller"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 35
 local TARGET_FREE_SLOTS = 4
-local RELOCATE_BELOW_ONLINE = 7 -- Порог переезда (в диапазоне 5-8 игроков)
+local RELOCATE_BELOW_ONLINE = 7 -- Порог переезда (диапазон 5-8 игроков)
 local AUTO_SEND_TRADE_REQUEST = false -- Seller никогда не кидает трейд первым
 local SCAN_INTERVAL = 2
 local TRADE_HOP_GRACE_SECONDS = 30
 local MAX_SELLER_LOG = 150
 
-local SavePath = "ps99_booth_seller_state_v2.json"
-local BridgePath = "ps99_trade_bridge_v2.json"
+local SavePath = "ps99_booth_seller_state_v2_1.json"
+local BridgePath = "ps99_trade_bridge_v2_1.json"
 
 local Alive = true
 local Hopping = false
@@ -28,7 +28,7 @@ local Busy = false
 local TradeBusy = false
 local LowSlotsHoldUntil = 0
 local LastBoothTryAt = 0
-local StatusLine = "Seller готов"
+local StatusLine = "Seller v2.1 готов"
 local GuiRoot = nil
 local Connections = {}
 local MarketUI = { Built = false, RefreshSearch = nil }
@@ -348,9 +348,6 @@ local function RemoveTrustedUserId(uidStr)
 	return true
 end
 
--- ============================================================================
--- МОСТ ДЛЯ СВЯЗКИ SELLER + SNIPER
--- ============================================================================
 local function GetTrustedUserIdList()
 	local list = {}
 	for uidStr, allowed in pairs(SellerState.trustedUserIds or {}) do
@@ -442,7 +439,6 @@ local function PickSemiFullServer(targetFree)
 				local free = maxPlayers - playing
 				local diff = math.abs(free - wantFree)
 
-				-- Строгий приоритет: ~4 свободных слота (отклонение до 1 слота: 3..5) и нормальный онлайн
 				if free >= 2 and free <= 7 and playing >= 12 then
 					local item = {
 						id = srv.id,
@@ -542,7 +538,6 @@ local function EnsureInValidPlazaServer()
 	local playerNow = EstimateCurrentPlayerCount()
 	local minOnlineBeforeMove = math.clamp(tonumber(SellerState.relocateBelowOnline) or RELOCATE_BELOW_ONLINE, 5, 8)
 
-	-- Переезжаем только когда онлайн падает ниже заданного порога (5-8 игроков)
 	if playerNow < minOnlineBeforeMove then
 		TeleportToSuitablePlaza(string.format(
 			"Онлайн ниже порога (%d < %d) -> переезд на сервер с ~%d свободными слотами",
@@ -1075,7 +1070,7 @@ local function ComputeListingPrice(itemName, category, itemData)
 end
 
 -- ============================================================================
--- СИСТЕМА ТРЕЙДОВ (ЖДЁТ ЗАПРОС ОТ ДРУГА/ID, ПРИНИМАЕТ И ПОДТВЕРЖДАЕТ НАДЁЖНО)
+-- СИСТЕМА ТРЕЙДОВ (ПРИНИМАЕТ ЗАПРОСЫ ОТ ДОВЕРЕННЫХ ID/ДРУЗЕЙ, НЕ КИДАЕТ ПЕРВЫМ)
 -- ============================================================================
 local TRADE_FORCE_RESET_AFTER = 120
 
@@ -1597,6 +1592,11 @@ local function RecoverMissingOrStuckTrade()
 		ResetStuckTradeState("timeout")
 		TradeWatchStartedAt = now
 		return
+	end
+
+	local lastSeen = IncomingTradeSeenForPartner[tostring(trustedPl.UserId)]
+	if lastSeen and (now - lastSeen) < 12 and not TradeBusy then
+		AcceptIncomingRequestIfPossible(trustedPl.UserId, ActiveTradeId)
 	end
 
 	if AUTO_SEND_TRADE_REQUEST and not TradeBusy and ActiveTradeId == nil and not guiOpen then
