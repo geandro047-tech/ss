@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED UI + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v2.3 Seller Fixed"
+local SCRIPT_VERSION = "v2.4 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -1363,10 +1363,9 @@ local function ComputeListingPrice(itemName, category, itemData)
 end
 
 -- ============================================================================
--- СИСТЕМА ТРЕЙДОВ (ПРИЁМ + ОТПРАВКА ДОВЕРЕННЫМ ID/ДРУЗЬЯМ + АВТО-READY/CONFIRM)
+-- СИСТЕМА ТРЕЙДОВ (ТОЛЬКО ПРИЁМ ЗАПРОСОВ + НАДЁЖНЫЙ ПРИЁМ И ПОДТВЕРЖДЕНИЕ СДЕЛКИ)
 -- ============================================================================
-local TRADE_WAIT_FROM_TRUSTED_SECONDS = 4
-local TRADE_RETRY_COOLDOWN_SECONDS = 8
+local ALLOW_OUTGOING_TRADE_REQUEST = false
 local TRADE_FORCE_RESET_AFTER = 120
 
 local ActiveTradeId = nil
@@ -1375,7 +1374,6 @@ local PartnerReady = false
 local PartnerConfirmed = false
 local SelfReadySent = false
 local SelfConfirmedSent = false
-local LastTradeRecoverAt = 0
 local TradeWatchStartedAt = 0
 local TradeWatchPartnerId = nil
 local IncomingTradeSeenForPartner = {}
@@ -1520,29 +1518,49 @@ local function MarkInventoryDelta(beforeSnapshot)
 end
 
 local function SendTradeReadyStep(tradeId)
-	if not Remotes.TradeSetReady then return false end
-	if tradeId ~= nil then
-		local ok = FireOrInvoke(Remotes.TradeSetReady, tradeId, true, 2)
-		if ok then return true end
-		ok = FireOrInvoke(Remotes.TradeSetReady, tradeId, true)
-		if ok then return true end
+	local sent = false
+	if TradingCmds then
+		for _, fnName in ipairs({ "SetReady", "Ready", "ToggleReady" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				pcall(fn, TradingCmds, true)
+				pcall(fn, true)
+				sent = true
+			end
+		end
 	end
-	local okFallback = FireOrInvoke(Remotes.TradeSetReady, true, 2)
-	if okFallback then return true end
-	return FireOrInvoke(Remotes.TradeSetReady, true)
+	if Remotes.TradeSetReady then
+		if tradeId ~= nil then
+			if FireOrInvoke(Remotes.TradeSetReady, tradeId, true, 2) then sent = true end
+			if FireOrInvoke(Remotes.TradeSetReady, tradeId, true) then sent = true end
+		end
+		if FireOrInvoke(Remotes.TradeSetReady, true, 2) then sent = true end
+		if FireOrInvoke(Remotes.TradeSetReady, true) then sent = true end
+	end
+	return sent
 end
 
 local function SendTradeConfirmStep(tradeId)
-	if not Remotes.TradeSetConfirmed then return false end
-	if tradeId ~= nil then
-		local ok = FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true, 2)
-		if ok then return true end
-		ok = FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true)
-		if ok then return true end
+	local sent = false
+	if TradingCmds then
+		for _, fnName in ipairs({ "SetConfirmed", "Confirm", "Accept" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				pcall(fn, TradingCmds, true)
+				pcall(fn, true)
+				sent = true
+			end
+		end
 	end
-	local okFallback = FireOrInvoke(Remotes.TradeSetConfirmed, true, 2)
-	if okFallback then return true end
-	return FireOrInvoke(Remotes.TradeSetConfirmed, true)
+	if Remotes.TradeSetConfirmed then
+		if tradeId ~= nil then
+			if FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true, 2) then sent = true end
+			if FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true) then sent = true end
+		end
+		if FireOrInvoke(Remotes.TradeSetConfirmed, true, 2) then sent = true end
+		if FireOrInvoke(Remotes.TradeSetConfirmed, true) then sent = true end
+	end
+	return sent
 end
 
 local function RunTradeSessionLoop(partnerUid, tradeId)
@@ -1567,7 +1585,7 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	local lastReadyTryAt = 0
 	local lastConfirmTryAt = 0
 
-	PushLog("TRADE", string.format("Сессия трейда с %s (id=%s)", tostring(partnerUid), tostring(ActiveTradeId or "gui/auto")))
+	PushLog("TRADE", string.format("Сессия трейда с %s (id=%s) — принимаю и подтверждаю", tostring(partnerUid), tostring(ActiveTradeId or "gui/auto")))
 
 	while Alive and not SellerState.paused and (os.clock() - startClock) < 150 do
 		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + 15)
@@ -1578,30 +1596,27 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 			FireOrInvoke(Remotes.TradeAlive, ActiveTradeId, os.clock())
 		end
 
-		if (PartnerReady or guiOpen) and not SelfReadySent and (os.clock() - lastReadyTryAt) >= 1.2 then
+		if (guiOpen or ActiveTradeId ~= nil or PartnerReady) and (os.clock() - lastReadyTryAt) >= 1.1 then
 			lastReadyTryAt = os.clock()
 			if SendTradeReadyStep(ActiveTradeId) then
 				SelfReadySent = true
-				PushLog("TRADE", "Отправил Ready в трейде")
-				task.wait(0.35)
 			end
 		end
 
-		if (PartnerConfirmed or (SelfReadySent and PartnerReady)) and not SelfConfirmedSent and (os.clock() - lastConfirmTryAt) >= 1.2 then
+		if (guiOpen or ActiveTradeId ~= nil or SelfReadySent or PartnerConfirmed) and (os.clock() - lastConfirmTryAt) >= 1.2 then
 			lastConfirmTryAt = os.clock()
 			if SendTradeConfirmStep(ActiveTradeId) then
 				SelfConfirmedSent = true
-				PushLog("TRADE", "Подтвердил трейд")
 			end
 		end
 
-		if ActiveTradeId == nil and not guiOpen and (SelfConfirmedSent or PartnerConfirmed or (os.clock() - startClock) > 8) then
+		if not guiOpen and SelfReadySent and SelfConfirmedSent and ((os.clock() - startClock) > 2.5) then
 			break
 		end
-		if ActiveTradeId ~= nil and not guiOpen and SelfConfirmedSent and ((os.clock() - startClock) > 3) then
+		if not guiOpen and ActiveTradeId == nil and (os.clock() - startClock) > 10 then
 			break
 		end
-		task.wait(0.35)
+		task.wait(0.3)
 	end
 
 	task.wait(1.0)
@@ -1645,39 +1660,15 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 		end
 	end
 	if Remotes.TradeAccept then
-		if sessionId ~= nil then FireOrInvoke(Remotes.TradeAccept, sessionId) end
+		if sessionId ~= nil then
+			FireOrInvoke(Remotes.TradeAccept, sessionId)
+			if pl then FireOrInvoke(Remotes.TradeAccept, pl, sessionId) end
+		end
 		if pl then
 			FireOrInvoke(Remotes.TradeAccept, pl)
 			FireOrInvoke(Remotes.TradeAccept, pl.UserId)
 		end
 	end
-end
-
-local function SendTradeRequestToPlayer(pl)
-	if not pl or not pl.UserId then return false end
-	if TradingCmds then
-		for _, fnName in ipairs({ "Request", "SendRequest", "Invite" }) do
-			local fn = rawget(TradingCmds, fnName)
-			if type(fn) == "function" then
-				local ok, res = pcall(fn, TradingCmds, pl)
-				if not ok then ok, res = pcall(fn, pl) end
-				if ok then
-					local sid = ExtractTradeSessionId(res)
-					if sid ~= nil then ActiveTradeId = sid end
-					return true
-				end
-			end
-		end
-	end
-	if Remotes.TradeRequest then
-		local ok, res = FireOrInvoke(Remotes.TradeRequest, pl)
-		if ok then
-			local sid = ExtractTradeSessionId(res)
-			if sid ~= nil then ActiveTradeId = sid end
-			return true
-		end
-	end
-	return false
 end
 
 local function HandleIncomingTradeEvent(a1, a2, a3, a4)
@@ -1698,6 +1689,7 @@ local function HandleIncomingTradeEvent(a1, a2, a3, a4)
 		IncomingTradeSeenForPartner[tostring(foundUid)] = os.clock()
 		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + TRADE_HOP_GRACE_SECONDS)
 		AcceptIncomingRequestIfPossible(foundUid, sessionId)
+		PushLog("TRADE-IN", string.format("Принял входящий запрос трейда от %s (id=%s)", tostring(foundUid), tostring(sessionId or "auto")))
 		if not TradeBusy then
 			task.spawn(function() RunTradeSessionLoop(foundUid, sessionId) end)
 		end
@@ -1807,25 +1799,16 @@ local function RecoverMissingOrStuckTrade()
 	end
 
 	local lastIncomingAt = IncomingTradeSeenForPartner[tostring(trustedPl.UserId)] or 0
-	if (now - lastIncomingAt) < 12 then
+	if (now - lastIncomingAt) < 12 and not TradeBusy then
 		AcceptIncomingRequestIfPossible(trustedPl.UserId, ActiveTradeId)
-		if not TradeBusy then
-			task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
-		end
+		task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
 		return
 	end
 
-	if not TradeBusy and ActiveTradeId == nil and not guiOpen then
-		if (now - TradeWatchStartedAt) >= TRADE_WAIT_FROM_TRUSTED_SECONDS and (now - LastTradeRecoverAt) >= TRADE_RETRY_COOLDOWN_SECONDS then
-			LastTradeRecoverAt = now
-			if SendTradeRequestToPlayer(trustedPl) then
-				PushLog("TRADE-SEND", string.format("Отправил запрос трейда %s (%d)", trustedPl.Name, trustedPl.UserId))
-				task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
-			end
-		end
+	if ALLOW_OUTGOING_TRADE_REQUEST and not TradeBusy and ActiveTradeId == nil and not guiOpen then
+		-- Исходящие запросы отключены: трейд кидает снайпер, Seller только принимает
 	end
 end
-
 -- ============================================================================
 -- ВЫСТАВЛЕНИЕ ЛОТОВ И РУЧНОЕ ОБНОВЛЕНИЕ RAP
 -- ============================================================================
