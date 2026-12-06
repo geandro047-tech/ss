@@ -1,155 +1,62 @@
--- ============================================================================
--- PS99 BOOTH SELLER 2 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
--- ============================================================================
-local SCRIPT_VERSION = "v2 Seller"
-local PLAZA_PLACE_ID = 15502339080
-local PLAZA_MAX_PLAYERS = 50
-local SCAN_INTERVAL = 1.5
-local MAX_SELLER_LOG = 250
-local MIN_FREE_SLOTS_TARGET = 4
-local MIN_ONLINE_PLAYERS = 5
-local RELOCATE_BELOW_SLOTS = MIN_FREE_SLOTS_TARGET
-local TRADE_BATCH_BUYS = 20
-local TRADE_PROFIT_THRESHOLD = 10000000
-local TRADE_HOP_GRACE_SECONDS = 180
-
--- Впиши сюда нужные ID стендов (например: { "10", "11", "12", "13", "14", "15", "16", "17", "18" })
--- Если список пустой — сам выберет стенды с дальних/нижних координат
-local PREFERRED_BOOTH_IDS = { "10", "11", "12", "13", "14", "15", "16", "17", "18" }
-
-local function ClearTable(tbl)
-	if type(tbl) ~= "table" then return end
-	if type(table) == "table" and type(table.clear) == "function" then
-		pcall(table.clear, tbl)
-		return
-	end
-	for k in pairs(tbl) do tbl[k] = nil end
-end
-
-local function SafeGetEnv()
-	if type(getgenv) == "function" then
-		local ok, g = pcall(getgenv)
-		if ok and type(g) == "table" then return g end
-	end
-	if type(shared) == "table" then return shared end
-	return _G
-end
-
 local Players = game:GetService("Players")
-local HttpService = game:GetService("HttpService")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local ReplicatedFirst = game:GetService("ReplicatedFirst")
 local TeleportService = game:GetService("TeleportService")
-
-local CoreGui = nil
-pcall(function() CoreGui = game:GetService("CoreGui") end)
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
 
 local LocalPlayer = Players.LocalPlayer
-if not LocalPlayer then
-	pcall(function()
-		if Players.GetPropertyChangedSignal then
-			Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
-			LocalPlayer = Players.LocalPlayer
-		elseif Players.PlayerAdded then
-			LocalPlayer = Players.PlayerAdded:Wait()
-		end
-	end)
-end
+local env = (type(getgenv) == "function" and getgenv()) or _G
 
-if not game:IsLoaded() then
-	pcall(function()
-		if game.Loaded and type(game.Loaded.Wait) == "function" then
-			game.Loaded:Wait()
-		end
-	end)
-end
+local SCRIPT_VERSION = "v2 Seller (Fixed)"
+local PLAZA_PLACE_ID = 15502339080
+local PLAZA_MAX_PLAYERS = 35
+local TARGET_FREE_SLOTS = 4
+local RELOCATE_BELOW_ONLINE = 7 -- Порог переезда (в диапазоне 5-8 игроков)
+local AUTO_SEND_TRADE_REQUEST = false -- Seller никогда не кидает трейд первым
+local SCAN_INTERVAL = 2
+local TRADE_HOP_GRACE_SECONDS = 30
+local MAX_SELLER_LOG = 150
 
-pcall(function()
-	if ReplicatedFirst and type(ReplicatedFirst.RemoveDefaultLoadingScreen) == "function" then
-		ReplicatedFirst:RemoveDefaultLoadingScreen()
-	end
-end)
-
-local env = SafeGetEnv()
-if type(env.SELLER_BOT_STOP) == "function" then
-	pcall(env.SELLER_BOT_STOP)
-end
-
-local function CaptureSellerSource()
-	if type(env.SELLER_BOT_SOURCE) == "string" and #env.SELLER_BOT_SOURCE > 100 then
-		return env.SELLER_BOT_SOURCE
-	end
-	if debug and type(debug.info) == "function" then
-		for level = 1, 8 do
-			local okS, src = pcall(debug.info, level, "s")
-			if okS and type(src) == "string" and src ~= "" then
-				local clean = src:gsub("^@", ""):gsub("^file:///", ""):gsub("^file://", "")
-				if type(isfile) == "function" and type(readfile) == "function" then
-					local okEx, ex = pcall(isfile, clean)
-					if okEx and ex then
-						local okR, txt = pcall(readfile, clean)
-						if okR and type(txt) == "string" and #txt > 100 then
-							env.SELLER_BOT_SOURCE = txt
-							return txt
-						end
-					end
-				end
-				if #src > 250 and src:find("SELLER_BOT_STOP") then
-					env.SELLER_BOT_SOURCE = src
-					return src
-				end
-			end
-		end
-	end
-	return nil
-end
-CaptureSellerSource()
-
-local function QueueSellerOnTeleport()
-	local src = CaptureSellerSource()
-	if type(src) ~= "string" or #src < 100 then return end
-	local payload = string.format([[
-local g = (type(getgenv) == "function" and getgenv()) or (type(shared) == "table" and shared) or _G
-if g.SELLER_BOT_BOOTING then return end
-g.SELLER_BOT_BOOTING = true
-local payload = %q
-g.SELLER_BOT_SOURCE = payload
-local fn = loadstring(payload)
-g.SELLER_BOT_BOOTING = false
-if type(fn) == "function" then fn() end
-]], src)
-
-	for _, fn in ipairs({
-		queue_on_teleport, queueonteleport, env.queue_on_teleport, env.queueonteleport,
-		syn and syn.queue_on_teleport, fluxus and fluxus.queue_on_teleport, real and real.queue_on_teleport,
-	}) do
-		if type(fn) == "function" then pcall(fn, payload) end
-	end
-end
-QueueSellerOnTeleport()
+local SavePath = "ps99_booth_seller_state_v2.json"
+local BridgePath = "ps99_trade_bridge_v2.json"
 
 local Alive = true
-local Connections = {}
-local GuiRoot = nil
-local Busy = false
 local Hopping = false
-local LastBoothTryAt = 0
-local LowSlotsHoldUntil = 0
+local Busy = false
 local TradeBusy = false
-local StatusLine = "Запуск Seller..."
-local RefreshUI = function() end
-local AddLogRow = function() end
+local LowSlotsHoldUntil = 0
+local LastBoothTryAt = 0
+local StatusLine = "Seller готов"
+local GuiRoot = nil
+local Connections = {}
+local MarketUI = { Built = false, RefreshSearch = nil }
 local RebuildSellList = function() end
 local RefreshTrustedListUI = function() end
-local MarketUI = { Built = false, Pages = {} }
+local AddLogRow = function() end
+local RefreshUI = function() end
 
 local function Track(conn)
-	if conn and type(conn.Disconnect) == "function" then
-		Connections[#Connections + 1] = conn
-	end
+	if conn then Connections[#Connections + 1] = conn end
 	return conn
+end
+
+local function SetStatus(txt)
+	StatusLine = tostring(txt or "")
+	pcall(RefreshUI)
+end
+
+local function swarn(...)
+	warn("[PS99-SELLER]", ...)
+end
+
+local function QueueSellerOnTeleport()
+	local q = (type(queue_on_teleport) == "function" and queue_on_teleport)
+		or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+	if q and type(env.PS99_SELLER_SOURCE) == "string" and env.PS99_SELLER_SOURCE ~= "" then
+		pcall(q, env.PS99_SELLER_SOURCE)
+	end
 end
 
 local function StopScript()
@@ -157,186 +64,21 @@ local function StopScript()
 	for _, c in ipairs(Connections) do
 		pcall(function() c:Disconnect() end)
 	end
-	ClearTable(Connections)
+	table.clear(Connections)
 	if GuiRoot then
 		pcall(function() GuiRoot:Destroy() end)
 		GuiRoot = nil
 	end
 end
-env.SELLER_BOT_STOP = StopScript
-
-local function slog(...)
-	local parts = {}
-	for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
-	pcall(print, "[SELLER " .. SCRIPT_VERSION .. "] " .. table.concat(parts, " "))
-end
-
-local function swarn(...)
-	local parts = {}
-	for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
-	pcall(warn, "[SELLER " .. SCRIPT_VERSION .. "] " .. table.concat(parts, " "))
-end
-
-local function SetStatus(msg)
-	StatusLine = tostring(msg)
-	pcall(RefreshUI)
-end
-
--- ============================================================================
--- КАТАЛОГ И КАТЕГОРИИ (КАК В SNIPER)
--- ============================================================================
-local ALL_CATEGORIES = {
-	"Pet", "Enchant", "Egg", "Lootbox", "Cards",
-	"Ultimate", "Booth", "Hoverboard", "Misc", "Potion"
-}
-
-local PET_SUBRULES = {
-	"All Huges",
-	"All Titanics",
-	"All Gargantuans",
-	"All Exclusives",
-	"All Non Big Exclusives",
-}
-
-local DefaultCardPackItems = {
-	"Axolotl Pack", "Pog Pack", "Ninja Pack", "BIG Pack", "Meme Pack", "Retro Pack",
-	"Nightmare Pack", "Fantasy Pack", "Superhero Pack", "Super Hero Pack", "Ghostly Pack", "Anime Pack",
-	"Camo Axolotl Card", "Chill Axolotl Card", "Nature Axolotl Card", "Fancy Axolotl Card", "Huge Storm Axolotl Card",
-	"Pog Dog Card", "Pog Dragon Card", "Pog Monkey Card", "Pog Shark Card", "Huge Pog Cat Card",
-	"Ninja Snake Card", "Ninja Otter Card", "Kung Fu Monkey Card", "Sensei Penguin Card", "Huge Ninja Capybara Card",
-	"Empyrean Lion Card", "Tech Chest Mimic Card", "Red Balloon Panda Card", "Blue BIG Maskot Card", "Huge Arcane Dominus Card",
-	"Titanic Signature BIG Maskot Card", "Noob Card", "Hippomelon Card", "Hot Dooooog Card", "Huge Hubert Card", "Titanic Pop Cat Card",
-	"Gamer Shiba Card", "Error Cat Card", "Pixel Dragon Card", "Retro Bulldog Card", "Huge Arcade Dog Card",
-	"Hellhound Card", "Immortuus Card", "Ghoul Horse Card", "Phantom Wolf Card", "Huge Nightmare Dog Card",
-	"Lumi Axolotl Card", "Fairy Moth Card", "Hydra Cat Card", "Wicked Agony Card", "Huge Blurred Axolotl Card",
-	"Titanic Cupcake Pegasus Card", "Super Seal Card", "Super Bat Card", "Super Axolotl Card", "Huge Super Spider Card", "Titanic Super Wolf Card",
-}
-
-local DefaultCatalogByCategory = {
-	["Pet"] = {
-		"All Huges", "All Titanics", "All Gargantuans", "All Exclusives", "All Non Big Exclusives",
-	},
-	["Enchant"] = {
-		"Chest Breaker", "Diamond Gift Hunter", "Secret Hunter", "Super Lightning",
-		"Huge Hunter", "Boss Chest Mimic", "Fortune", "Strong Pet", "Tap Power", "Magnet",
-	},
-	["Egg"] = {
-		"Active Huge Egg", "Exclusive Anime Egg", "Exclusive Atlantean Egg", "Exclusive Aura Egg",
-		"Exclusive Balloon Egg", "Exclusive Beast Egg", "Exclusive Bejeweled Egg", "Exclusive Black Hole Egg",
-		"Exclusive Blazing Egg", "Exclusive Brainrot Egg", "Exclusive Capybara Egg", "Exclusive Cartoon Egg",
-		"Exclusive Chad Egg", "Exclusive Classic Egg", "Exclusive Cosmic Egg", "Exclusive Crystal Egg",
-		"Exclusive Dominus Egg", "Exclusive Dot Matrix Egg", "Exclusive Dragon Egg", "Exclusive Elemental Egg",
-		"Exclusive Emoji Egg", "Exclusive Flex Egg", "Exclusive Fruit Egg", "Exclusive Googly Egg",
-		"Exclusive Hologram Egg", "Exclusive Horror Egg", "Exclusive Hypnotic Egg", "Exclusive Jelly Egg",
-		"Exclusive Jolly Egg", "Exclusive Jurassic Egg", "Exclusive Kaiju Egg", "Exclusive Luchador Egg",
-		"Exclusive Matryoshka Egg", "Exclusive Meme Egg", "Exclusive Midnight Egg", "Exclusive Neon Egg",
-		"Exclusive Neon Twilight Egg", "Exclusive Nightmare Egg", "Exclusive Original Egg", "Exclusive Patchwork Egg",
-		"Exclusive Sad Egg", "Exclusive Sketch Egg", "Exclusive Snow Globe Egg", "Exclusive Snowflake Egg",
-		"Exclusive Soul Egg", "Exclusive Spirit Egg", "Exclusive SpongeBob Egg", "Exclusive Stargazing Egg",
-		"Exclusive Super Coral Egg", "Exclusive Super Jelly Egg", "Exclusive Superhero Egg", "Exclusive Totem Egg",
-		"Exclusive Treasure Egg", "Exclusive Valentine's Egg", "Exclusive Valkyrie Egg", "Exclusive Xmas Egg",
-		"Exclusive Yin-Yang Egg", "Gargantuan Machine Grim Reaper Egg", "Grinch Egg", "Gym Egg",
-		"Huge Machine Angelus Egg", "Huge Machine Blurred Dominus Egg", "Huge Machine Butterfly Egg",
-		"Huge Machine Kraken Egg", "Magma Unit Egg", "Valentine's Present",
-	},
-	["Lootbox"] = {
-		"Hype Egg", "Hype Egg#2", "Hype Egg #3", "2026 New Year's Gift", "Adventurer's Lootbox",
-		"Global Event Gift", "Halloween Lucky Block Gift", "Titanic Easter Gift", "Time Trial Gift",
-		"2023 Titanic Christmas Present", "2024 Anniversary Gift", "2024 Gargantuan Christmas Present",
-		"2024 New Year's Gift", "2025 New Year's Gift", "Adoption Gift", "Autumn Gift", "Basketball Gift",
-		"Buff Gym Gift", "Candy Corn Gift", "Clan Gift", "Clan Gift #2", "Color Gift",
-		"Cosmic Basketball Gift", "Dino Gift", "Doodle Gift", "Elemental Gift", "Evil Gift",
-		"Ghostface Gift", "Glitched Gift", "Good Gift", "Good vs. Evil Gift", "Graffiti Gift",
-		"Gym Gift", "Hellfire Gift", "Huge Easter Gift", "Jolly Gift", "Love Gift", "Lucky Gift",
-		"Magma Tower Defense Gift", "Matrix Tower Defense Gift", "Meteor Gift", "Pet Games Gift",
-		"Pumpkin Gift", "Rave Gift", "School Gift", "Slime Gift", "Snowflake Gift", "Spider Gift",
-		"Summer Gift", "Sun Angelus Gift", "Tower Defense Gift", "Tropical Gift", "Turkey Gift", "Wooden Gift",
-	},
-	["Cards"] = DefaultCardPackItems,
-	["Ultimate"] = {},
-	["Booth"] = {},
-	["Hoverboard"] = {},
-	["Misc"] = {
-		"Customer Rarity Boost", "Customer Rarity Boost II", "Box Drops Boost", "Box Drops Boost II",
-		"Booth Slot Voucher", "Crystal Key", "Crystal Key: Upper Half", "Crystal Key: Lower Half",
-		"Exclusive Ticket", "Fantasy Key", "Tech Key", "MVP Key", "Clan Ticket", "Mystery Ticket",
-	},
-	["Potion"] = {
-		"The Cocktail", "The Cocktail II", "Huge Potion", "Titanic XP Potion", "Huge XP Potion",
-		"Mastery XP Potion", "Ultra Mastery XP Potion", "Damage Potion IX", "Damage Potion X",
-		"Diamonds Potion IX", "Diamonds Potion X", "Treasure Hunter Potion IX", "Treasure Hunter Potion X",
-	},
-}
-
-local ClassAliases = {
-	["Pet"] = "Pet", ["Pets"] = "Pet", ["Huge"] = "Pet", ["Titanic"] = "Pet", ["Gargantuan"] = "Pet",
-	["Enchant"] = "Enchant", ["Enchants"] = "Enchant", ["Book"] = "Enchant", ["Books"] = "Enchant",
-	["Egg"] = "Egg", ["Eggs"] = "Egg",
-	["Lootbox"] = "Lootbox", ["Lootboxes"] = "Lootbox", ["Gift"] = "Lootbox", ["Gifts"] = "Lootbox", ["Present"] = "Lootbox", ["Presents"] = "Lootbox",
-	["Card"] = "Cards", ["Cards"] = "Cards", ["Pack"] = "Cards", ["Packs"] = "Cards",
-	["Ultimate"] = "Ultimate", ["Ultimates"] = "Ultimate",
-	["Booth"] = "Booth", ["Booths"] = "Booth", ["BoothSkin"] = "Booth", ["BoothSkins"] = "Booth",
-	["Hoverboard"] = "Hoverboard", ["Hoverboards"] = "Hoverboard", ["Board"] = "Hoverboard", ["Boards"] = "Hoverboard",
-	["Misc"] = "Misc", ["MiscItems"] = "Misc", ["Consumable"] = "Misc", ["Consumables"] = "Misc",
-	["Key"] = "Misc", ["Keys"] = "Misc", ["Ticket"] = "Misc", ["Tickets"] = "Misc", ["Charm"] = "Misc", ["Charms"] = "Misc", ["Fruit"] = "Misc", ["Fruits"] = "Misc",
-	["Potion"] = "Potion", ["Potions"] = "Potion",
-}
-
-local RomanToNum = {
-	["i"] = 1, ["ii"] = 2, ["iii"] = 3, ["iv"] = 4, ["v"] = 5,
-	["vi"] = 6, ["vii"] = 7, ["viii"] = 8, ["ix"] = 9, ["x"] = 10, ["xi"] = 11
-}
-
-local Suffixes = { k = 1e3, m = 1e6, b = 1e9, t = 1e12 }
-
-local function Suffix(v)
-	v = tonumber(v) or 0
-	if v >= 1e12 then local x = v/1e12 return x % 1 == 0 and ("%.0ft"):format(x) or ("%.1ft"):format(x)
-	elseif v >= 1e9 then local x = v/1e9 return x % 1 == 0 and ("%.0fb"):format(x) or ("%.1fb"):format(x)
-	elseif v >= 1e6 then local x = v/1e6 return x % 1 == 0 and ("%.0fm"):format(x) or ("%.1fm"):format(x)
-	elseif v >= 1e3 then local x = v/1e3 return x % 1 == 0 and ("%.0fk"):format(x) or ("%.1fk"):format(x)
-	else return tostring(math.floor(v)) end
-end
-
-local function ParsePrice(s)
-	local clean = tostring(s or ""):gsub("%s", ""):lower()
-	if clean == "" then return nil, "" end
-	local num, suf = clean:match("^(%d+%.?%d*)([kmbt]?)$")
-	if not num then return nil, nil end
-	local val = tonumber(num) * (Suffixes[suf] or 1)
-	if val <= 0 then return nil, nil end
-	return math.floor(val), clean
-end
-
-local function ParseRapPercent(s)
-	local raw = tostring(s or ""):gsub("%s", "")
-	if raw == "" then return nil, "" end
-	local signChar, numStr = raw:match("^([+-]?)(%d+%.?%d*)%%?$")
-	if not numStr then return nil, nil end
-	local num = tonumber(numStr)
-	if not num then return nil, nil end
-	local pct = num
-	if signChar == "+" then pct = 100 + num
-	elseif signChar == "-" then pct = math.max(0, 100 - num) end
-	if pct < 0 or pct > 1000 then return nil, nil end
-	local fmt = (pct % 1 == 0 and ("%d%%"):format(pct)) or (tostring(pct) .. "%")
-	return pct, fmt
-end
-
--- ============================================================================
--- СОХРАНЕНИЯ И МОСТ ТРЕЙДОВ (JSON + ENV)
--- ============================================================================
-local SavePath = "ps99_seller_shared_v1.json"
-local BridgePath = "ps99_trade_bridge_v1.json"
 
 local function ReadJsonFile(path)
 	if type(isfile) == "function" and type(readfile) == "function" then
-		local okEx, ex = pcall(isfile, path)
-		if okEx and ex then
-			local okR, txt = pcall(readfile, path)
-			if okR and type(txt) == "string" and #txt > 0 then
-				local okJ, dec = pcall(function() return HttpService:JSONDecode(txt) end)
-				if okJ and type(dec) == "table" then return dec end
+		local okEx, exists = pcall(isfile, path)
+		if okEx and exists then
+			local okRd, content = pcall(readfile, path)
+			if okRd and type(content) == "string" and #content > 0 then
+				local okDec, data = pcall(function() return HttpService:JSONDecode(content) end)
+				if okDec and type(data) == "table" then return data end
 			end
 		end
 	end
@@ -345,85 +87,113 @@ end
 
 local function WriteJsonFile(path, tbl)
 	if type(writefile) == "function" then
-		pcall(function() writefile(path, HttpService:JSONEncode(tbl)) end)
+		pcall(function()
+			writefile(path, HttpService:JSONEncode(tbl))
+		end)
 	end
 end
 
-local function NormalizeName(val)
-	local s = tostring(val or ""):lower()
-	s = s:gsub("™", ""):gsub("®", ""):gsub("’", "'")
-	s = s:gsub("[%p]", " ")
-	s = s:gsub("%f[%w](xi|x|ix|viii|vii|vi|iv|v|iii|ii|i)%f[%W]", function(r)
-		return tostring(RomanToNum[r] or r)
-	end)
-	return s:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+local function NormalizeName(s)
+	return tostring(s or ""):lower():gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
-local function IsCardOrPackName(name, rawCat)
-	local s = tostring(name or ""):lower()
-	local c = tostring(rawCat or ""):lower()
-	if c == "card" or c == "cards" or c == "pack" or c == "packs" then return true end
-	return s:find("%f[%a]card%f[%A]") ~= nil or s:find("%f[%a]pack%f[%A]") ~= nil
-end
+local ALL_CATEGORIES = {
+	"Pet", "Enchant", "Egg", "Lootbox", "Cards",
+	"Ultimate", "Booth", "Hoverboard", "Misc", "Potion"
+}
 
-local function NormalizeCategory(raw, name)
-	if type(raw) == "table" then
-		raw = rawget(raw, "Name") or rawget(raw, "_id") or rawget(raw, "id")
+local PET_SUBRULES = {
+	"All Huges", "All Titanics", "All Gargantuans", "All Exclusives"
+}
+
+local PREFERRED_BOOTH_IDS = { 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 }
+
+local DefaultCatalogByCategory = {
+	Pet = { "Huge Happy Rock", "Titanic Hubert", "Gargantuan Present Cat" },
+	Enchant = { "Chest Mimic", "Boss Chest Mimic" },
+	Egg = { "Exclusive Egg" },
+	Lootbox = { "Gift Bag" },
+	Cards = { "Shiny Card Pack" },
+	Ultimate = { "Tsunami Ultimate" },
+	Booth = { "VIP Booth" },
+	Hoverboard = { "Neon Hoverboard" },
+	Misc = { "Diamond Print" },
+	Potion = { "Damage Potion IX" },
+}
+
+local function NormalizeCategory(rawCat, itemName)
+	local lowC = tostring(rawCat or ""):lower()
+	local lowN = tostring(itemName or ""):lower()
+	for _, cat in ipairs(ALL_CATEGORIES) do
+		if lowC == cat:lower() then return cat end
 	end
-	if IsCardOrPackName(name, raw) then return "Cards" end
-	if type(raw) ~= "string" or raw == "" then return "Misc" end
-	if ClassAliases[raw] then return ClassAliases[raw] end
-	local low = raw:lower()
-	if low:find("potion") or low:find("cocktail") then return "Potion" end
-	if low:find("enchant") or low:find("book") then return "Enchant" end
-	if low:find("card") or low:find("pack") then return "Cards" end
-	if low:find("booth") then return "Booth" end
-	if low:find("hoverboard") or low:find("board") then return "Hoverboard" end
-	if low:find("ultimate") then return "Ultimate" end
-	if low:find("gift") or low:find("present") or low:find("loot") then return "Lootbox" end
-	if low:find("egg") then return "Egg" end
-	if low:find("huge") or low:find("titanic") or low:find("gargantuan") or low:find("pet") then return "Pet" end
+	if lowC:find("pet", 1, true) or lowN:find("huge", 1, true) or lowN:find("titanic", 1, true) or lowN:find("gargantuan", 1, true) then
+		return "Pet"
+	end
+	if lowC:find("enchant", 1, true) then return "Enchant" end
+	if lowC:find("egg", 1, true) then return "Egg" end
+	if lowC:find("loot", 1, true) or lowC:find("gift", 1, true) or lowC:find("bag", 1, true) then return "Lootbox" end
+	if lowC:find("card", 1, true) then return "Cards" end
+	if lowC:find("ult", 1, true) then return "Ultimate" end
+	if lowC:find("booth", 1, true) then return "Booth" end
+	if lowC:find("hover", 1, true) then return "Hoverboard" end
+	if lowC:find("potion", 1, true) then return "Potion" end
 	return "Misc"
 end
 
-local function DefaultSellerState()
-	local catDefaults = {}
-	for _, cat in ipairs(ALL_CATEGORIES) do
-		catDefaults[cat] = {
-			enabled = true,
-			autoSubrules = (cat == "Pet"),
-			manualPrice = "",
-			rapPercent = "105%",
-		}
-	end
-	local petSub = {}
-	for _, subName in ipairs(PET_SUBRULES) do
-		petSub[subName] = {
-			enabled = false,
-			manualPrice = "",
-			rapPercent = "105%",
-		}
-	end
-	return {
+local function ParsePrice(str)
+	local clean = tostring(str or ""):lower():gsub("%s+", "")
+	if clean == "" then return nil, nil end
+	local numStr, multStr = clean:match("^([%d%.]+)([kmb]?)$")
+	local val = tonumber(numStr)
+	if not val or val <= 0 then return nil, nil end
+	local mult = 1
+	if multStr == "k" then mult = 1e3
+	elseif multStr == "m" then mult = 1e6
+	elseif multStr == "b" then mult = 1e9 end
+	local total = math.floor(val * mult)
+	return total, tostring(total)
+end
+
+local function ParseRapPercent(str)
+	local clean = tostring(str or ""):gsub("%%", ""):gsub("%s+", "")
+	local val = tonumber(clean)
+	if not val or val <= 0 then return nil, nil end
+	val = math.floor(val)
+	return val, tostring(val) .. "%"
+end
+
+local function Suffix(n)
+	n = tonumber(n) or 0
+	if n >= 1e9 then return string.format("%.2fb", n / 1e9) end
+	if n >= 1e6 then return string.format("%.2fm", n / 1e6) end
+	if n >= 1e3 then return string.format("%.1fk", n / 1e3) end
+	return tostring(math.floor(n))
+end
+
+local function LoadSellerState()
+	local d = {
 		paused = false,
 		autoJoinPlaza = true,
 		autoOpenBooth = true,
-		minFreeSlots = MIN_FREE_SLOTS_TARGET,
-		relocateBelowSlots = RELOCATE_BELOW_SLOTS,
-		minOnlinePlayers = MIN_ONLINE_PLAYERS,
-		acceptFriends = true,
+		targetFreeSlots = TARGET_FREE_SLOTS,
+		relocateBelowOnline = RELOCATE_BELOW_ONLINE,
+		acceptFriends = false,
 		trustedUserIds = {},
-		categories = catDefaults,
-		petSubrules = petSub,
+		categories = {},
+		petSubrules = {},
 		items = {},
 		lockedPrices = {},
 		logs = {},
 		stats = { tradedIn = 0, listed = 0, relisted = 0, relocated = 0 },
 	}
-end
+	for _, cat in ipairs(ALL_CATEGORIES) do
+		d.categories[cat] = { enabled = true, autoSubrules = (cat == "Pet"), manualPrice = "", rapPercent = "105%" }
+	end
+	for _, sub in ipairs(PET_SUBRULES) do
+		d.petSubrules[sub] = { enabled = true, manualPrice = "", rapPercent = "105%" }
+	end
 
-local function LoadSellerState()
-	local d = DefaultSellerState()
 	local raw = ReadJsonFile(SavePath)
 	if type(raw) ~= "table" and type(env.PS99_SELLER_STATE) == "table" then
 		raw = env.PS99_SELLER_STATE
@@ -433,9 +203,8 @@ local function LoadSellerState()
 	if type(raw.paused) == "boolean" then d.paused = raw.paused end
 	if type(raw.autoJoinPlaza) == "boolean" then d.autoJoinPlaza = raw.autoJoinPlaza end
 	if type(raw.autoOpenBooth) == "boolean" then d.autoOpenBooth = raw.autoOpenBooth end
-	if type(raw.minFreeSlots) == "number" then d.minFreeSlots = math.max(MIN_FREE_SLOTS_TARGET, math.floor(raw.minFreeSlots)) end
-	if type(raw.relocateBelowSlots) == "number" then d.relocateBelowSlots = math.max(1, math.floor(raw.relocateBelowSlots)) end
-	if type(raw.minOnlinePlayers) == "number" then d.minOnlinePlayers = math.max(1, math.floor(raw.minOnlinePlayers)) end
+	if type(raw.targetFreeSlots) == "number" then d.targetFreeSlots = math.clamp(math.floor(raw.targetFreeSlots), 2, 10) end
+	if type(raw.relocateBelowOnline) == "number" then d.relocateBelowOnline = math.clamp(math.floor(raw.relocateBelowOnline), 5, 8) end
 	if type(raw.acceptFriends) == "boolean" then d.acceptFriends = raw.acceptFriends end
 
 	if type(raw.trustedUserIds) == "table" then
@@ -580,7 +349,7 @@ local function RemoveTrustedUserId(uidStr)
 end
 
 -- ============================================================================
--- МОСТ ДЛЯ СВЯЗКИ SELLER + 1-2 SNIPER
+-- МОСТ ДЛЯ СВЯЗКИ SELLER + SNIPER
 -- ============================================================================
 local function GetTrustedUserIdList()
 	local list = {}
@@ -601,10 +370,8 @@ local function SyncSellerBridge()
 	bridge.sellerName = lp and lp.Name or bridge.sellerName
 	bridge.sellerJobId = (game.PlaceId == PLAZA_PLACE_ID and type(game.JobId) == "string" and game.JobId ~= "") and game.JobId or bridge.sellerJobId
 	bridge.sellerUpdatedAt = os.time()
-	bridge.minFreeSlots = SellerState.minFreeSlots or MIN_FREE_SLOTS_TARGET
-	bridge.minOnlinePlayers = SellerState.minOnlinePlayers or MIN_ONLINE_PLAYERS
-	bridge.batchBuys = TRADE_BATCH_BUYS
-	bridge.profitThreshold = TRADE_PROFIT_THRESHOLD
+	bridge.targetFreeSlots = SellerState.targetFreeSlots or TARGET_FREE_SLOTS
+	bridge.relocateBelowOnline = SellerState.relocateBelowOnline or RELOCATE_BELOW_ONLINE
 	bridge.trustedUserIds = GetTrustedUserIdList()
 	bridge.acceptFriends = SellerState.acceptFriends == true
 	bridge.tradeBusy = TradeBusy == true
@@ -613,7 +380,7 @@ local function SyncSellerBridge()
 end
 
 -- ============================================================================
--- ПЕРЕХОД ИЗ ОСНОВНОГО МИРА В PLAZA + ПОЛУЗАБИТЫЕ СЕРВЕРА (ДО 50 СЛОТОВ)
+-- ПОЛУЗАБИТЫЕ СЕРВЕРА PLAZA (ЦЕЛЬ: 4 СВОБОДНЫХ СЛОТА; ПЕРЕЕЗД ПРИ ОНЛАЙНЕ < 5-8)
 -- ============================================================================
 local function HttpGetRaw(url)
 	local req = (syn and syn.request) or http_request or request or (http and http.request)
@@ -651,31 +418,13 @@ local function EstimateCurrentFreeSlots()
 	return math.max(0, maxPl - curPl)
 end
 
-local function HasTrustedOrFriendOnServer()
-	for _, pl in ipairs(Players:GetPlayers()) do
-		if pl ~= LocalPlayer and pl.UserId then
-			local uidStr = tostring(pl.UserId)
-			if SellerState.trustedUserIds and SellerState.trustedUserIds[uidStr] == true then
-				return true, pl
-			end
-			if SellerState.acceptFriends == true and LocalPlayer then
-				local ok, isFriend = pcall(function() return LocalPlayer:IsFriendsWith(pl.UserId) end)
-				if ok and isFriend == true then
-					return true, pl
-				end
-			end
-		end
-	end
-	return false, nil
-end
-
-local function PickSemiFullServer(minFree, minOnline)
-	local reqFree = tonumber(minFree) or MIN_FREE_SLOTS_TARGET
-	local reqOnline = tonumber(minOnline) or MIN_ONLINE_PLAYERS
-	local pool = {}
+local function PickSemiFullServer(targetFree)
+	local wantFree = math.clamp(tonumber(targetFree) or TARGET_FREE_SLOTS, 2, 10)
+	local exactOrNear = {}
+	local fallbackPool = {}
 	local cursor = ""
 
-	for _ = 1, 4 do
+	for _ = 1, 5 do
 		local url = string.format(
 			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100%s",
 			PLAZA_PLACE_ID,
@@ -691,13 +440,27 @@ local function PickSemiFullServer(minFree, minOnline)
 				local playing = tonumber(srv.playing) or 0
 				local maxPlayers = tonumber(srv.maxPlayers) or PLAZA_MAX_PLAYERS
 				local free = maxPlayers - playing
-				if free >= reqFree and playing >= reqOnline then
-					pool[#pool + 1] = { id = srv.id, free = free, playing = playing, maxPlayers = maxPlayers }
+				local diff = math.abs(free - wantFree)
+
+				-- Строгий приоритет: ~4 свободных слота (отклонение до 1 слота: 3..5) и нормальный онлайн
+				if free >= 2 and free <= 7 and playing >= 12 then
+					local item = {
+						id = srv.id,
+						free = free,
+						playing = playing,
+						maxPlayers = maxPlayers,
+						diff = diff,
+					}
+					if diff <= 1 then
+						exactOrNear[#exactOrNear + 1] = item
+					else
+						fallbackPool[#fallbackPool + 1] = item
+					end
 				end
 			end
 		end
 
-		if #pool >= 12 then break end
+		if #exactOrNear >= 8 then break end
 		if type(dec.nextPageCursor) == "string" and dec.nextPageCursor ~= "" then
 			cursor = dec.nextPageCursor
 		else
@@ -705,12 +468,13 @@ local function PickSemiFullServer(minFree, minOnline)
 		end
 	end
 
-	if #pool > 0 then
-		table.sort(pool, function(a, b)
-			if a.playing == b.playing then return a.free > b.free end
+	local chosenPool = (#exactOrNear > 0) and exactOrNear or fallbackPool
+	if #chosenPool > 0 then
+		table.sort(chosenPool, function(a, b)
+			if a.diff ~= b.diff then return a.diff < b.diff end
 			return a.playing > b.playing
 		end)
-		return pool[math.random(math.min(#pool, 5))]
+		return chosenPool[1]
 	end
 	return nil
 end
@@ -718,10 +482,10 @@ end
 local function TeleportToSuitablePlaza(reason)
 	if Hopping or not Alive then return false end
 	Hopping = true
-	SetStatus(reason or "Поиск полузабитой Trading Plaza (до 50 игроков, 4+ свободных слота)...")
+	SetStatus(reason or "Поиск сервера с ~4 свободными слотами...")
 	QueueSellerOnTeleport()
 
-	local target = PickSemiFullServer(SellerState.minFreeSlots, SellerState.minOnlinePlayers)
+	local target = PickSemiFullServer(SellerState.targetFreeSlots or TARGET_FREE_SLOTS)
 	local lp = LocalPlayer or Players.LocalPlayer
 	if target and lp then
 		SellerState.stats.relocated = (SellerState.stats.relocated or 0) + 1
@@ -735,7 +499,7 @@ local function TeleportToSuitablePlaza(reason)
 				pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
 			else
 				Hopping = false
-				SetStatus("Не удалось перейти на выбранный сервер; остаюсь и повторю попытку")
+				SetStatus("Не удалось перейти на выбранный сервер; повторю попытку")
 				return false
 			end
 		end
@@ -743,8 +507,8 @@ local function TeleportToSuitablePlaza(reason)
 		PushLog("HOP", "Подходящий сервер не найден; выполняю первичный вход в Trading Plaza")
 		pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
 	else
-		PushLog("HOP-WAIT", "Не найден полузабитый сервер с нужными параметрами")
-		SetStatus("Подходящий сервер пока не найден; повторный поиск через 10 секунд")
+		PushLog("HOP-WAIT", "Не найден сервер с ~4 свободными слотами")
+		SetStatus("Сервер с ~4 свободными слотами не найден; повтор через 10 секунд")
 		task.delay(10, function()
 			Hopping = false
 			pcall(RefreshUI)
@@ -771,55 +535,27 @@ local function EnsureInValidPlazaServer()
 		return false
 	end
 
-	if TradeBusy then
-		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + TRADE_HOP_GRACE_SECONDS)
+	if TradeBusy or os.clock() < LowSlotsHoldUntil then
 		return true
 	end
 
-	local freeNow = EstimateCurrentFreeSlots()
 	local playerNow = EstimateCurrentPlayerCount()
-	local minBeforeMove = tonumber(SellerState.minFreeSlots) or MIN_FREE_SLOTS_TARGET
-	local minPlayers = tonumber(SellerState.minOnlinePlayers) or MIN_ONLINE_PLAYERS
+	local minOnlineBeforeMove = math.clamp(tonumber(SellerState.relocateBelowOnline) or RELOCATE_BELOW_ONLINE, 5, 8)
 
-	if playerNow < minPlayers then
-		LowSlotsHoldUntil = 0
+	-- Переезжаем только когда онлайн падает ниже заданного порога (5-8 игроков)
+	if playerNow < minOnlineBeforeMove then
 		TeleportToSuitablePlaza(string.format(
-			"Мало игроков (%d/%d) -> переезд на полузабитый",
-			playerNow, minPlayers
+			"Онлайн ниже порога (%d < %d) -> переезд на сервер с ~%d свободными слотами",
+			playerNow, minOnlineBeforeMove, SellerState.targetFreeSlots or TARGET_FREE_SLOTS
 		))
 		return false
 	end
 
-	if freeNow < minBeforeMove then
-		local hasTrustedNow = HasTrustedOrFriendOnServer()
-		local now = os.clock()
-		if hasTrustedNow then
-			if LowSlotsHoldUntil <= now then
-				LowSlotsHoldUntil = now + TRADE_HOP_GRACE_SECONDS
-				PushLog("HOP-HOLD", string.format(
-					"Слотов %d/%d (зашёл снайпер/друг) — жду трейд %ds перед переездом",
-					freeNow, minBeforeMove, TRADE_HOP_GRACE_SECONDS
-				))
-			end
-			if now < LowSlotsHoldUntil then
-				return true
-			end
-		end
-
-		LowSlotsHoldUntil = 0
-		TeleportToSuitablePlaza(string.format(
-			"Мало свободных слотов (%d/%d, игроков %d) -> переезд",
-			freeNow, minBeforeMove, playerNow
-		))
-		return false
-	end
-
-	LowSlotsHoldUntil = 0
 	return true
 end
 
 -- ============================================================================
--- РЕМОУТЫ И МОДУЛИ PS99 (СТЕНД + ЛОТЫ + ТРЕЙДЫ + RAP)
+-- РЕМОУТЫ И МОДУЛИ PS99
 -- ============================================================================
 local Library = ReplicatedStorage and (ReplicatedStorage:FindFirstChild("Library") or ReplicatedStorage:WaitForChild("Library", 20))
 local ClientLib = Library and (Library:FindFirstChild("Client") or Library:WaitForChild("Client", 20))
@@ -834,6 +570,7 @@ end
 local BoothCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("BoothCmds"))
 local RAPCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("RAPCmds"))
 local SaveMod = SafeRequire(ClientLib and ClientLib:FindFirstChild("Save"))
+local TradingCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("TradingCmds"))
 
 local function FindRemoteExactOrPattern(exactNames, patterns)
 	if not Network then return nil end
@@ -856,23 +593,6 @@ local function FindRemoteExactOrPattern(exactNames, patterns)
 	return nil
 end
 
-local function FindAllRemotesByPattern(patterns)
-	local found = {}
-	if not Network then return found end
-	for _, inst in ipairs(Network:GetDescendants()) do
-		if inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent") then
-			local lowName = inst.Name:lower()
-			for _, pat in ipairs(patterns or {}) do
-				if lowName:find(tostring(pat):lower(), 1, true) then
-					found[#found + 1] = inst
-					break
-				end
-			end
-		end
-	end
-	return found
-end
-
 local Remotes = {
 	ClaimBooth = FindRemoteExactOrPattern({ "Booths_ClaimBooth" }, { "booths_claimbooth", "claimbooth" }),
 	ClaimAnyBooth = FindRemoteExactOrPattern({ "Booths_ClaimAnyBooth" }, { "claimanybooth" }),
@@ -884,7 +604,6 @@ local Remotes = {
 	TradeAccept = FindRemoteExactOrPattern({ "Server: Trading: Accept", "Trading: Accept", "Server: Trading: Incoming" }, { "trading: accept", "trading: incoming", "accept trade" }),
 	TradeSetReady = FindRemoteExactOrPattern({ "Server: Trading: Set Ready", "Trading: Set Ready" }, { "trading: set ready", "set ready", "setready" }),
 	TradeSetConfirmed = FindRemoteExactOrPattern({ "Server: Trading: Set Confirmed", "Trading: Set Confirmed" }, { "trading: set confirmed", "set confirmed", "setconfirmed" }),
-	TradeSetItem = FindRemoteExactOrPattern({ "Server: Trading: Set Item", "Trading: Set Item" }, { "trading: set item", "set item", "setitem" }),
 	TradeAlive = FindRemoteExactOrPattern({ "Server: Trading: Alive", "Trading: Alive" }, { "trading: alive" }),
 	TradeDecline = FindRemoteExactOrPattern({ "Server: Trading: Decline", "Server: Trading: Reject" }, { "trading: decline", "trading: reject" }),
 }
@@ -1090,7 +809,6 @@ local function EnsureBoothOpen()
 	end)
 
 	if Remotes.ClaimBooth then
-		-- 1) Сначала пробуем свободные стенды из PREFERRED_BOOTH_IDS
 		for _, cand in ipairs(freePreferred) do
 			local ok = FireOrInvoke(Remotes.ClaimBooth, tostring(cand.id))
 			if ok then
@@ -1102,7 +820,6 @@ local function EnsureBoothOpen()
 			end
 		end
 
-		-- 2) Если не сработало с первого раза — повторяем по списку PREFERRED_BOOTH_IDS
 		for _, pid in ipairs(preferredList) do
 			FireOrInvoke(Remotes.ClaimBooth, tostring(pid))
 			task.wait(0.25)
@@ -1113,7 +830,6 @@ local function EnsureBoothOpen()
 		end
 	end
 
-	-- 3) Только если заданные стенды не подошли или не найдены — берём остальные
 	if Remotes.ClaimBooth and #freeOther > 0 then
 		for _, cand in ipairs(freeOther) do
 			local ok = FireOrInvoke(Remotes.ClaimBooth, tostring(cand.id))
@@ -1141,7 +857,7 @@ local function EnsureBoothOpen()
 end
 
 -- ============================================================================
--- МАРКЕТ, RAP И ФИКСАЦИЯ ЦЕНЫ НА МОМЕНТ ПОЛУЧЕНИЯ
+-- МАРКЕТ, RAP И ФИКСАЦИЯ ЦЕНЫ
 -- ============================================================================
 local MarketSync = {
 	PriceUrl = "https://ps99rap.com/api/items",
@@ -1359,19 +1075,16 @@ local function ComputeListingPrice(itemName, category, itemData)
 end
 
 -- ============================================================================
--- СИСТЕМА ТРЕЙДОВ (ПРИЁМ ЗАПРОСОВ + АВТО-READY/CONFIRM БЕЗ ЗАВИСАНИЙ)
+-- СИСТЕМА ТРЕЙДОВ (ЖДЁТ ЗАПРОС ОТ ДРУГА/ID, ПРИНИМАЕТ И ПОДТВЕРЖДАЕТ НАДЁЖНО)
 -- ============================================================================
-local TRADE_WAIT_FROM_TRUSTED_SECONDS = 8
-local TRADE_RETRY_COOLDOWN_SECONDS = 15
 local TRADE_FORCE_RESET_AFTER = 120
 
 local ActiveTradeId = nil
 local ActivePartnerId = nil
 local PartnerReady = false
 local PartnerConfirmed = false
-local SelfReadySent = false
-local SelfConfirmedSent = false
-local LastTradeRecoverAt = 0
+local SelfReadyDone = false
+local SelfConfirmedDone = false
 local TradeWatchStartedAt = 0
 local TradeWatchPartnerId = nil
 local IncomingTradeSeenForPartner = {}
@@ -1426,6 +1139,66 @@ local function ExtractTradeSessionId(...)
 	return ActiveTradeId
 end
 
+local function ClickTradeGuiButton(mode)
+	local containers = {}
+	if LocalPlayer then
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pg then containers[#containers + 1] = pg end
+	end
+	if CoreGui then containers[#containers + 1] = CoreGui end
+
+	local targets = (mode == "confirm") and { "confirm", "accept" } or { "ready" }
+
+	for _, root in ipairs(containers) do
+		for _, gui in ipairs(root:GetChildren()) do
+			if gui ~= GuiRoot then
+				for _, desc in ipairs(gui:GetDescendants()) do
+					if (desc:IsA("TextButton") or desc:IsA("ImageButton")) and desc.Visible and desc.Active then
+						local nLow = desc.Name:lower()
+						local tLow = (desc:IsA("TextButton") and tostring(desc.Text or ""):lower()) or ""
+						local matched = false
+						for _, kw in ipairs(targets) do
+							if nLow:find(kw, 1, true) or tLow:find(kw, 1, true) then
+								matched = true
+								break
+							end
+						end
+						if matched and not nLow:find("cancel", 1, true) and not tLow:find("cancel", 1, true) then
+							pcall(function()
+								if desc.Activated then
+									for _, conn in ipairs(getconnections and getconnections(desc.Activated) or {}) do
+										conn:Fire()
+									end
+								end
+							end)
+							pcall(function()
+								if desc.MouseButton1Click then
+									for _, conn in ipairs(getconnections and getconnections(desc.MouseButton1Click) or {}) do
+										conn:Fire()
+									end
+								end
+							end)
+							if VirtualInputManager then
+								local cx = desc.AbsolutePosition.X + (desc.AbsoluteSize.X * 0.5)
+								local cy = desc.AbsolutePosition.Y + (desc.AbsoluteSize.Y * 0.5)
+								if cx > 0 and cy > 0 then
+									pcall(function()
+										VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+										task.wait(0.05)
+										VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+									end)
+								end
+							end
+							return true
+						end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
 local function IsTradeGuiVisible()
 	local containers = {}
 	if LocalPlayer then
@@ -1448,7 +1221,7 @@ local function IsTradeGuiVisible()
 				for _, desc in ipairs(gui:GetDescendants()) do
 					if desc:IsA("GuiObject") and desc.Visible then
 						local dLow = desc.Name:lower()
-						if (dLow:find("trade", 1, true) and (dLow:find("offer", 1, true) or dLow:find("ready", 1, true) or dLow:find("confirm", 1, true) or dLow:find("window", 1, true) or dLow:find("main", 1, true))) then
+						if dLow == "cancel" or (dLow:find("trade", 1, true) and (dLow:find("offer", 1, true) or dLow:find("ready", 1, true) or dLow:find("confirm", 1, true) or dLow:find("window", 1, true) or dLow:find("main", 1, true))) then
 							return true
 						end
 					end
@@ -1532,30 +1305,66 @@ local function MarkInventoryDelta(beforeSnapshot)
 	return addedCount, names
 end
 
-local function SendTradeReadyStep(tradeId)
-	if not Remotes.TradeSetReady then return false end
-	if tradeId ~= nil then
-		local ok = FireOrInvoke(Remotes.TradeSetReady, tradeId, true, 2)
-		if ok then return true end
-		ok = FireOrInvoke(Remotes.TradeSetReady, tradeId, true)
-		if ok then return true end
+local function TriggerReadyAction(tradeId)
+	local didSomething = false
+
+	if TradingCmds then
+		for _, fnName in ipairs({ "SetReady", "Ready", "ToggleReady" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				pcall(fn, TradingCmds, true)
+				pcall(fn, true)
+				didSomething = true
+			end
+		end
 	end
-	local okFallback = FireOrInvoke(Remotes.TradeSetReady, true, 2)
-	if okFallback then return true end
-	return FireOrInvoke(Remotes.TradeSetReady, true)
+
+	if Remotes.TradeSetReady then
+		if tradeId ~= nil then
+			local ok1 = FireOrInvoke(Remotes.TradeSetReady, tradeId, true)
+			local ok2 = FireOrInvoke(Remotes.TradeSetReady, tradeId, true, 2)
+			if ok1 or ok2 then didSomething = true end
+		end
+		local okNoId = FireOrInvoke(Remotes.TradeSetReady, true)
+		if okNoId then didSomething = true end
+	end
+
+	if ClickTradeGuiButton("ready") then
+		didSomething = true
+	end
+
+	return didSomething
 end
 
-local function SendTradeConfirmStep(tradeId)
-	if not Remotes.TradeSetConfirmed then return false end
-	if tradeId ~= nil then
-		local ok = FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true, 2)
-		if ok then return true end
-		ok = FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true)
-		if ok then return true end
+local function TriggerConfirmAction(tradeId)
+	local didSomething = false
+
+	if TradingCmds then
+		for _, fnName in ipairs({ "SetConfirmed", "Confirm", "Accept" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				pcall(fn, TradingCmds, true)
+				pcall(fn, true)
+				didSomething = true
+			end
+		end
 	end
-	local okFallback = FireOrInvoke(Remotes.TradeSetConfirmed, true, 2)
-	if okFallback then return true end
-	return FireOrInvoke(Remotes.TradeSetConfirmed, true)
+
+	if Remotes.TradeSetConfirmed then
+		if tradeId ~= nil then
+			local ok1 = FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true)
+			local ok2 = FireOrInvoke(Remotes.TradeSetConfirmed, tradeId, true, 2)
+			if ok1 or ok2 then didSomething = true end
+		end
+		local okNoId = FireOrInvoke(Remotes.TradeSetConfirmed, true)
+		if okNoId then didSomething = true end
+	end
+
+	if ClickTradeGuiButton("confirm") then
+		didSomething = true
+	end
+
+	return didSomething
 end
 
 local function RunTradeSessionLoop(partnerUid, tradeId)
@@ -1571,8 +1380,8 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	ActiveTradeId = tradeId or ActiveTradeId
 	PartnerReady = false
 	PartnerConfirmed = false
-	SelfReadySent = false
-	SelfConfirmedSent = false
+	SelfReadyDone = false
+	SelfConfirmedDone = false
 
 	local beforeSnapshot = CaptureInventorySnapshot()
 	local startClock = os.clock()
@@ -1580,7 +1389,7 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	local lastReadyTryAt = 0
 	local lastConfirmTryAt = 0
 
-	PushLog("TRADE", string.format("Сессия трейда с %s (id=%s) — жду готовности партнёра", tostring(partnerUid), tostring(ActiveTradeId or "gui/auto")))
+	PushLog("TRADE", string.format("Сессия трейда с %s — принимаю и подтверждаю", tostring(partnerUid)))
 
 	while Alive and not SellerState.paused and (os.clock() - startClock) < 150 do
 		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + 15)
@@ -1591,32 +1400,26 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 			FireOrInvoke(Remotes.TradeAlive, ActiveTradeId, os.clock())
 		end
 
-		if (PartnerReady or guiOpen) and not SelfReadySent and (os.clock() - lastReadyTryAt) >= 1.2 then
+		if (PartnerReady or guiOpen) and (os.clock() - lastReadyTryAt) >= 1.2 then
 			lastReadyTryAt = os.clock()
-			local sentOk = SendTradeReadyStep(ActiveTradeId)
-			if sentOk then
-				SelfReadySent = true
-				PushLog("TRADE", "Отправил Ready в трейде (" .. tostring(ActiveTradeId or "active") .. ")")
-				task.wait(0.35)
+			if TriggerReadyAction(ActiveTradeId) and not SelfReadyDone then
+				SelfReadyDone = true
+				PushLog("TRADE", "Отправил Ready в трейде")
 			end
 		end
 
-		if (PartnerConfirmed or (SelfReadySent and PartnerReady)) and not SelfConfirmedSent and (os.clock() - lastConfirmTryAt) >= 1.2 then
+		if (PartnerConfirmed or SelfReadyDone or guiOpen) and (os.clock() - lastConfirmTryAt) >= 1.2 then
 			lastConfirmTryAt = os.clock()
-			local confOk = SendTradeConfirmStep(ActiveTradeId)
-			if confOk then
-				SelfConfirmedSent = true
-				PushLog("TRADE", "Подтвердил трейд (" .. tostring(ActiveTradeId or "active") .. ")")
+			if TriggerConfirmAction(ActiveTradeId) and not SelfConfirmedDone then
+				SelfConfirmedDone = true
+				PushLog("TRADE", "Отправил Confirm в трейде")
 			end
 		end
 
-		if ActiveTradeId == nil and not guiOpen and (SelfConfirmedSent or PartnerConfirmed or (os.clock() - startClock) > 8) then
+		if not guiOpen and (SelfConfirmedDone or PartnerConfirmed or (os.clock() - startClock) > 12) then
 			break
 		end
-		if ActiveTradeId ~= nil and not guiOpen and SelfConfirmedSent and ((os.clock() - startClock) > 3) then
-			break
-		end
-		task.wait(0.35)
+		task.wait(0.3)
 	end
 
 	task.wait(1.2)
@@ -1625,17 +1428,17 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	SaveSellerNow()
 
 	if addedCount > 0 then
-		PushLog("TRADE", string.format("Трейд завершён с %s; добавлено в список и зафиксировано по RAP: %d | %s", tostring(partnerUid), addedCount, table.concat(names, ", ")))
+		PushLog("TRADE", string.format("Трейд завершён с %s; добавлено в список: %d | %s", tostring(partnerUid), addedCount, table.concat(names, ", ")))
 	else
-		PushLog("TRADE", string.format("Трейд завершён с %s (новые предметы не добавились)", tostring(partnerUid)))
+		PushLog("TRADE", string.format("Трейд завершён с %s", tostring(partnerUid)))
 	end
 
 	ActiveTradeId = nil
 	ActivePartnerId = nil
 	PartnerReady = false
 	PartnerConfirmed = false
-	SelfReadySent = false
-	SelfConfirmedSent = false
+	SelfReadyDone = false
+	SelfConfirmedDone = false
 	TradeBusy = false
 	SyncSellerBridge()
 end
@@ -1650,18 +1453,23 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 			end
 		end
 	end
-	if Remotes.TradeAccept then
-		if sessionId ~= nil then
-			FireOrInvoke(Remotes.TradeAccept, sessionId)
+	if TradingCmds then
+		for _, fnName in ipairs({ "Accept", "AcceptRequest", "Join" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				if pl then pcall(fn, TradingCmds, pl); pcall(fn, pl) end
+				if sessionId ~= nil then pcall(fn, TradingCmds, sessionId); pcall(fn, sessionId) end
+			end
 		end
+	end
+	if Remotes.TradeAccept then
+		if sessionId ~= nil then FireOrInvoke(Remotes.TradeAccept, sessionId) end
 		if pl then
 			FireOrInvoke(Remotes.TradeAccept, pl)
 			FireOrInvoke(Remotes.TradeAccept, pl.UserId)
 		end
 	end
-	if Remotes.TradeRequest and pl and not IsTradeGuiVisible() then
-		FireOrInvoke(Remotes.TradeRequest, pl)
-	end
+	ClickTradeGuiButton("confirm")
 end
 
 local function HandleIncomingTradeEvent(a1, a2, a3, a4)
@@ -1730,8 +1538,8 @@ local function BindTradingListeners()
 					ActiveTradeId = nil
 					PartnerReady = false
 					PartnerConfirmed = false
-					SelfReadySent = false
-					SelfConfirmedSent = false
+					SelfReadyDone = false
+					SelfConfirmedDone = false
 				end))
 			end
 		end
@@ -1750,8 +1558,8 @@ local function ResetStuckTradeState(reason)
 	ActivePartnerId = nil
 	PartnerReady = false
 	PartnerConfirmed = false
-	SelfReadySent = false
-	SelfConfirmedSent = false
+	SelfReadyDone = false
+	SelfConfirmedDone = false
 	TradeBusy = false
 	SyncSellerBridge()
 
@@ -1791,25 +1599,9 @@ local function RecoverMissingOrStuckTrade()
 		return
 	end
 
-	local lastIncomingAt = IncomingTradeSeenForPartner[tostring(trustedPl.UserId)] or 0
-	if TradeBusy or ActiveTradeId ~= nil or guiOpen or (now - lastIncomingAt) < 15 then
-		return
-	end
-
-	if (now - TradeWatchStartedAt) >= TRADE_WAIT_FROM_TRUSTED_SECONDS then
-		if (now - LastTradeRecoverAt) >= TRADE_RETRY_COOLDOWN_SECONDS then
-			LastTradeRecoverAt = now
-			if Remotes.TradeRequest then
-				PushLog("TRADE-WAIT", string.format(
-					"Ждал трейда от %s (%d) %.0fs — кидаю запрос сам",
-					trustedPl.Name, trustedPl.UserId, now - TradeWatchStartedAt
-				))
-				local ok, res = FireOrInvoke(Remotes.TradeRequest, trustedPl)
-				local sid = ExtractTradeSessionId(res)
-				if ok then
-					task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, sid) end)
-				end
-			end
+	if AUTO_SEND_TRADE_REQUEST and not TradeBusy and ActiveTradeId == nil and not guiOpen then
+		if Remotes.TradeRequest then
+			FireOrInvoke(Remotes.TradeRequest, trustedPl)
 		end
 	end
 end
@@ -1997,7 +1789,7 @@ local function ProcessSellingCycle()
 end
 
 -- ============================================================================
--- ИНТЕРФЕЙС (ГЛАВНАЯ / КАТЕГОРИИ И PET / КАТАЛОГ И СПИСОК / ТРЕЙДЫ / ЛОГ)
+-- ИНТЕРФЕЙС
 -- ============================================================================
 local function GetSafeGuiParent()
 	if type(gethui) == "function" then
@@ -2169,18 +1961,18 @@ local function BuildUI()
 		SaveSellerNow()
 	end)
 
-	Btn(autoRow, "📡 Переезд Plaza (5+/4+)", { Size = UDim2.fromOffset(175, 28), BackgroundColor3 = Theme.blue }, function()
-		task.spawn(function() TeleportToSuitablePlaza("Ручной переход в полузабитую Plaza (5+ онлайн / 4+ слота)") end)
+	Btn(autoRow, "📡 Переезд (~4 слота)", { Size = UDim2.fromOffset(175, 28), BackgroundColor3 = Theme.blue }, function()
+		task.spawn(function() TeleportToSuitablePlaza("Ручной переход на сервер с ~4 свободными слотами") end)
 	end)
 
-	-- КАТЕГОРИИ И ПОДРАЗДЕЛЫ PET (КАК В SNIPER)
+	-- КАТЕГОРИИ И ПОДРАЗДЕЛЫ PET
 	local catScroll = New("ScrollingFrame", {
 		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScrollBarThickness = 5,
 		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
 	}, pCats)
 	New("UIListLayout", { Padding = UDim.new(0, 5) }, catScroll)
 
-	Lbl(catScroll, "10 КАТЕГОРИЙ КАК В SNIPER: Pet, Enchant, Egg, Lootbox, Cards, Ultimate, Booth, Hoverboard, Misc, Potion", 11, { Size = UDim2.new(1, -6, 0, 20) }, true)
+	Lbl(catScroll, "10 КАТЕГОРИЙ: Pet, Enchant, Egg, Lootbox, Cards, Ultimate, Booth, Hoverboard, Misc, Potion", 11, { Size = UDim2.new(1, -6, 0, 20) }, true)
 
 	for _, cat in ipairs(ALL_CATEGORIES) do
 		local cState = SellerState.categories[cat]
@@ -2248,7 +2040,7 @@ local function BuildUI()
 		end)
 	end
 
-	-- КАТАЛОГ И СПИСОК ВЫСТАВКИ (ВКЛЮЧАЯ [TRADE] И ИСКЛЮЧЕНИЕ ИЗ ПРОДАЖИ)
+	-- КАТАЛОГ И СПИСОК ВЫСТАВКИ
 	local filterCats = { "All", "TradeOnly", "Pet", "Enchant", "Egg", "Lootbox", "Cards", "Ultimate", "Booth", "Hoverboard", "Misc", "Potion" }
 	local fCatIdx = 1
 	local mSearch = Box(pMarket, "", { Size = UDim2.new(0.30, -4, 0, 28), PlaceholderText = "Поиск предмета..." })
@@ -2455,10 +2247,10 @@ local function BuildUI()
 			local s = SellerState.stats
 			statLbl.Text = string.format("Трейдов принято: %d  |  Выставлено: %d  |  Перевыставлено: %d  |  Переездов: %d",
 				s.tradedIn or 0, s.listed or 0, s.relisted or 0, s.relocated or 0)
-			slotLbl.Text = string.format("Мир: %s | Игроков: %d/%d | Свободно слотов: %d (цель: %d+ онлайн / %d+ слота)",
+			slotLbl.Text = string.format("Мир: %s | Игроков: %d/%d | Свободно слотов: %d (цель: ~%d слота | переезд < %d онлайн)",
 				game.PlaceId == PLAZA_PLACE_ID and "Trading Plaza" or tostring(game.PlaceId),
 				EstimateCurrentPlayerCount(), GetServerMaxPlayers(), EstimateCurrentFreeSlots(),
-				SellerState.minOnlinePlayers or MIN_ONLINE_PLAYERS, SellerState.minFreeSlots or MIN_FREE_SLOTS_TARGET)
+				SellerState.targetFreeSlots or TARGET_FREE_SLOTS, SellerState.relocateBelowOnline or RELOCATE_BELOW_ONLINE)
 		end)
 	end
 
