@@ -1,7 +1,7 @@
 -- ============================================================================
--- PS99 BOOTH SELLER v1.8 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
+-- PS99 BOOTH SELLER v1.3 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
 -- ============================================================================
-local SCRIPT_VERSION = "v1.8 Seller"
+local SCRIPT_VERSION = "v1.3 Seller"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
