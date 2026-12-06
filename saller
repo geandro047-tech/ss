@@ -1,7 +1,7 @@
 -- ============================================================================
--- PS99 BOOTH SELLER v1.3 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
+-- PS99 BOOTH SELLER v1.4 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
 -- ============================================================================
-local SCRIPT_VERSION = "v1.3 Seller"
+local SCRIPT_VERSION = "v1.4 Seller"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -969,6 +969,22 @@ local function HasOwnBooth()
 	return false
 end
 
+local function GetBoothPositionScore(boothModel, idx)
+	local okPos, pos = pcall(function()
+		if boothModel:IsA("Model") then
+			local okP, p = pcall(function() return boothModel:GetPivot().Position end)
+			if okP and typeof(p) == "Vector3" then return p end
+		end
+		local part = boothModel:FindFirstChildWhichIsA("BasePart", true)
+		return part and part.Position or nil
+	end)
+	if okPos and typeof(pos) == "Vector3" then
+		-- В PS99 ряды стендов идут вдоль Z/X; берём больший Z или X, чтобы уйти от верхнего ряда
+		return math.floor((pos.Z * 100) + pos.X)
+	end
+	return idx
+end
+
 local function ExtractBoothNumber(boothModel, idx)
 	if boothModel then
 		for _, attrName in ipairs({ "BoothId", "ID", "Id", "Slot", "BoothNumber", "Number", "Index" }) do
@@ -992,45 +1008,37 @@ local function EnsureBoothOpen()
 	if (os.clock() - LastBoothTryAt) < 1.8 then return false end
 	LastBoothTryAt = os.clock()
 
-	SetStatus("Занимаю свободный стенд (приоритет нижним 10)...")
+	SetStatus("Занимаю стенд (приоритет нижним/дальним рядам)...")
 	local folder = GetBoothsContainer()
 	local freeCandidates = {}
 	if folder then
 		for idx, booth in ipairs(folder:GetChildren()) do
 			if IsBoothFree(booth) then
-				local numVal, claimStr = ExtractBoothNumber(booth, idx)
-				freeCandidates[#freeCandidates + 1] = { num = numVal, idx = idx, id = tostring(claimStr) }
+				local _, claimStr = ExtractBoothNumber(booth, idx)
+				local posScore = GetBoothPositionScore(booth, idx)
+				freeCandidates[#freeCandidates + 1] = { score = posScore, idx = idx, id = tostring(claimStr) }
 			end
 		end
 	end
 
+	-- Сортируем по убыванию координатного веса, чтобы брать нижний/дальний ряд, а не верхний
 	table.sort(freeCandidates, function(a, b)
-		if a.num == b.num then return a.idx > b.idx end
-		return a.num > b.num
+		if a.score == b.score then return a.idx > b.idx end
+		return a.score > b.score
 	end)
 
-	local bottomPriority = {}
-	local fallbackList = {}
-	for i, cand in ipairs(freeCandidates) do
-		if i <= PREFERRED_BOTTOM_BOOTHS_COUNT then
-			bottomPriority[#bottomPriority + 1] = cand.id
-		else
-			fallbackList[#fallbackList + 1] = cand.id
-		end
+	local orderedIds = {}
+	for _, cand in ipairs(freeCandidates) do
+		orderedIds[#orderedIds + 1] = cand.id
 	end
 
-	local orderedIds = {}
-	for _, id in ipairs(bottomPriority) do orderedIds[#orderedIds + 1] = id end
-	for _, id in ipairs(fallbackList) do orderedIds[#orderedIds + 1] = id end
-
 	if Remotes.ClaimBooth and #orderedIds > 0 then
-		for idxAttempt, claimId in ipairs(orderedIds) do
+		for _, claimId in ipairs(orderedIds) do
 			local ok = FireOrInvoke(Remotes.ClaimBooth, tostring(claimId))
 			if ok then
 				task.wait(0.55)
 				if HasOwnBooth() then
-					local zoneTag = (idxAttempt <= #bottomPriority) and "нижние 10" or "любой свободный"
-					PushLog("BOOTH", string.format("Стенд #%s занят (%s) через Booths_ClaimBooth", tostring(claimId), zoneTag))
+					PushLog("BOOTH", "Стенд #" .. tostring(claimId) .. " занят (нижний/дальний приоритет)")
 					return true
 				end
 			end
@@ -1280,12 +1288,20 @@ local function ComputeListingPrice(itemName, category, itemData)
 end
 
 -- ============================================================================
--- СИСТЕМА ТРЕЙДОВ (ПРИЁМ ОТ ДРУЗЕЙ/USERID + ОЖИДАНИЕ СНАЙПЕРА)
+-- СИСТЕМА ТРЕЙДОВ (ЖДЁТ 8 СЕК ОТ ДРУГА/USERID, ЕСЛИ ТИШИНА — КИДАЕТ САМ)
 -- ============================================================================
+local TRADE_WAIT_FROM_TRUSTED_SECONDS = 8
+local TRADE_RETRY_COOLDOWN_SECONDS = 12
+local TRADE_FORCE_RESET_AFTER = 35
+
 local ActiveTradeId = nil
 local ActivePartnerId = nil
 local PartnerReady = false
 local PartnerConfirmed = false
+local LastTradeRecoverAt = 0
+local TradeWatchStartedAt = 0
+local TradeWatchPartnerId = nil
+local IncomingTradeSeenForPartner = {}
 
 local function ExtractSenderUserId(val)
 	if type(val) == "number" then
@@ -1340,6 +1356,17 @@ local function IsTrustedTradeSender(uid)
 		if ok and isFriend == true then return true, "friend" end
 	end
 	return false, "not trusted"
+end
+
+local function FindTrustedPlayerOnServer()
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= LocalPlayer and pl.UserId then
+			if IsTrustedTradeSender(pl.UserId) then
+				return pl
+			end
+		end
+	end
+	return nil
 end
 
 local function CaptureInventorySnapshot()
@@ -1463,6 +1490,7 @@ local function HandleIncomingTradeEvent(a1, a2, a3)
 			PushLog("TRADE-IGNORE", "Запрос трейда от не доверенного UserId: " .. tostring(foundUid))
 			return
 		end
+		IncomingTradeSeenForPartner[tostring(foundUid)] = os.clock()
 		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + TRADE_HOP_GRACE_SECONDS)
 		if not TradeBusy then
 			task.spawn(function() RunTradeSessionLoop(foundUid, sessionId) end)
@@ -1503,6 +1531,93 @@ local function BindTradingListeners()
 end
 
 BindTradingListeners()
+
+local function ResetStuckTradeState(reason)
+	local hadActive = (ActiveTradeId ~= nil) or (TradeBusy == true)
+	if ActiveTradeId and Remotes.TradeDecline then
+		pcall(function() FireOrInvoke(Remotes.TradeDecline, ActiveTradeId) end)
+	end
+
+	pcall(function()
+		local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pg then
+			for _, gui in ipairs(pg:GetChildren()) do
+				local low = gui.Name:lower()
+				if low:find("trade") then
+					for _, child in ipairs(gui:GetChildren()) do
+						if child:IsA("Frame") and child.Visible and (low:find("trade") or child.Name:lower():find("trade")) then
+							child.Visible = false
+						end
+					end
+				end
+			end
+		end
+	end)
+
+	ActiveTradeId = nil
+	ActivePartnerId = nil
+	PartnerReady = false
+	PartnerConfirmed = false
+	TradeBusy = false
+	SyncSellerBridge()
+
+	if hadActive then
+		PushLog("TRADE-FIX", "Сброс зависшей сессии трейда (" .. tostring(reason or "recovery") .. ")")
+	end
+end
+
+-- Видит друга/доверенный UserId -> ждёт TRADE_WAIT_FROM_TRUSTED_SECONDS (8 сек).
+-- Если трейд от него не пришёл — кидает трейд сам.
+local function RecoverMissingOrStuckTrade()
+	if not Alive or SellerState.paused or Hopping then return end
+
+	local trustedPl = FindTrustedPlayerOnServer()
+	if not trustedPl then
+		TradeWatchStartedAt = 0
+		TradeWatchPartnerId = nil
+		return
+	end
+
+	local now = os.clock()
+	if TradeWatchPartnerId ~= trustedPl.UserId then
+		TradeWatchPartnerId = trustedPl.UserId
+		TradeWatchStartedAt = now
+		IncomingTradeSeenForPartner[tostring(trustedPl.UserId)] = nil
+	end
+
+	LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, now + TRADE_HOP_GRACE_SECONDS)
+
+	-- Если трейд уже идёт и завис дольше TRADE_FORCE_RESET_AFTER — сбрасываем
+	if TradeBusy and (now - TradeWatchStartedAt) >= TRADE_FORCE_RESET_AFTER then
+		ResetStuckTradeState("timeout")
+		TradeWatchStartedAt = now
+		return
+	end
+
+	-- Если входящий трейд уже пришёл недавно — не перехватываем, даём довести сделку
+	local lastIncomingAt = IncomingTradeSeenForPartner[tostring(trustedPl.UserId)] or 0
+	if TradeBusy or ActiveTradeId ~= nil or (now - lastIncomingAt) < 12 then
+		return
+	end
+
+	-- Ждём 8 сек от входа/обнаружения доверенного игрока; если тишина — кидаем сами
+	if (now - TradeWatchStartedAt) >= TRADE_WAIT_FROM_TRUSTED_SECONDS then
+		if (now - LastTradeRecoverAt) >= TRADE_RETRY_COOLDOWN_SECONDS then
+			LastTradeRecoverAt = now
+			if Remotes.TradeRequest then
+				PushLog("TRADE-WAIT", string.format(
+					"Ждал трейда от %s (%d) %.0fs — не дождался, кидаю трейд сам",
+					trustedPl.Name, trustedPl.UserId, now - TradeWatchStartedAt
+				))
+				local ok, res = FireOrInvoke(Remotes.TradeRequest, trustedPl)
+				local sid = ExtractTradeSessionId(res)
+				if ok then
+					task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, sid) end)
+				end
+			end
+		end
+	end
+end
 
 -- ============================================================================
 -- ОБХОД БАГА "ЗАВИСШИЙ / НЕ ПРИШЕДШИЙ ТРЕЙД ОТ СНАЙПЕРА"
