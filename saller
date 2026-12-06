@@ -9,7 +9,7 @@ local VirtualInputManager = pcall(function() return game:GetService("VirtualInpu
 local LocalPlayer = Players.LocalPlayer
 local env = (type(getgenv) == "function" and getgenv()) or _G
 
-local SCRIPT_VERSION = "v2 Seller (Fixed)"
+local SCRIPT_VERSION = "v2.1 Seller (Fixed)"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 35
 local TARGET_FREE_SLOTS = 4
