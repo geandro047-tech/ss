@@ -1,7 +1,7 @@
 -- ============================================================================
--- PS99 BOOTH SELLER v1.8 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
+-- PS99 BOOTH SELLER v1.9 (AUTO BOOTH + USERID AUTO-TRADE + SNIPER CATALOG)
 -- ============================================================================
-local SCRIPT_VERSION = "v1.8 Seller"
+local SCRIPT_VERSION = "v1.9 Seller"
 local PLAZA_PLACE_ID = 15502339080
 local SCAN_INTERVAL = 1.5
 local MAX_SELLER_LOG = 250
@@ -10,7 +10,7 @@ local MIN_ONLINE_PLAYERS = 5
 local RELOCATE_BELOW_SLOTS = MIN_FREE_SLOTS_TARGET
 local TRADE_BATCH_BUYS = 20
 local TRADE_PROFIT_THRESHOLD = 10000000
-local TRADE_HOP_GRACE_SECONDS = 30
+local TRADE_HOP_GRACE_SECONDS = 180
 local PREFERRED_LOW_BOOTHS_COUNT = 10
 
 local function ClearTable(tbl)
