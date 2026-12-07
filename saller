@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v3.3 Seller Fixed"
+local SCRIPT_VERSION = "v3.4 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -1460,14 +1460,14 @@ local function ScanGuiContainerForTrade(root)
 		local okG, isValid = pcall(function()
 			if gui == GuiRoot then return false end
 			if not (gui:IsA("ScreenGui") or gui:IsA("GuiObject")) then return false end
-			local lowName = gui.Name:lower()
+			local lowName = string.lower(tostring(gui.Name or ""))
 			if lowName:find("trade", 1, true) then
 				if gui:IsA("ScreenGui") and gui.Enabled then return true end
 				if gui:IsA("GuiObject") and gui.Visible then return true end
 			end
 			for _, desc in ipairs(gui:GetDescendants()) do
 				if desc:IsA("GuiObject") and desc.Visible then
-					local dLow = desc.Name:lower()
+					local dLow = string.lower(tostring(desc.Name or ""))
 					if dLow:find("trade", 1, true) and (
 						dLow:find("offer", 1, true)
 						or dLow:find("ready", 1, true)
@@ -1495,7 +1495,13 @@ local function IsTradeGuiVisible()
 			return true
 		end
 	end
-	if CoreGui and ScanGuiContainerForTrade(CoreGui) then
+	local okCore, foundInCore = pcall(function()
+		if CoreGui then
+			return ScanGuiContainerForTrade(CoreGui)
+		end
+		return false
+	end)
+	if okCore and foundInCore then
 		return true
 	end
 	return false
@@ -1704,15 +1710,15 @@ local function ClickAcceptTradeButtonInGui()
 	for _, desc in ipairs(pg:GetDescendants()) do
 		if desc == GuiRoot or (GuiRoot and desc:IsDescendantOf(GuiRoot)) then continue end
 		if desc:IsA("GuiButton") and desc.Visible then
-			local txt = SafeGetGuiText(desc):lower()
-			local nm = tostring(desc.Name or ""):lower()
+			local txt = string.lower(SafeGetGuiText(desc))
+			local nm = string.lower(tostring(desc.Name or ""))
 			if txt == "yes!" or txt == "yes" or txt == "accept" or nm == "yes" or nm:find("accept", 1, true) then
 				local anc = desc.Parent
 				local nearTrade = false
 				for _ = 1, 5 do
 					if not anc then break end
 					for _, sub in ipairs(anc:GetDescendants()) do
-						local st = SafeGetGuiText(sub):lower()
+						local st = string.lower(SafeGetGuiText(sub))
 						if st ~= "" and (st:find("trade", 1, true) or st:find("accept", 1, true)) then
 							nearTrade = true
 							break
@@ -1788,7 +1794,7 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 	if Network then
 		for _, inst in ipairs(Network:GetDescendants()) do
 			if (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")) then
-				local low = inst.Name:lower()
+				local low = string.lower(tostring(inst.Name or ""))
 				if low:find("trading", 1, true) and (low:find("accept", 1, true) or low:find("incoming", 1, true) or low:find("respond", 1, true) or low:find("request", 1, true)) then
 					if sessionId ~= nil then
 						FireOrInvoke(inst, sessionId, true)
@@ -1864,7 +1870,7 @@ end
 local function BindTradingListeners()
 	if not Network then return end
 	for _, inst in ipairs(Network:GetDescendants()) do
-		local low = inst.Name:lower()
+		local low = string.lower(tostring(inst.Name or ""))
 		if inst:IsA("RemoteEvent") then
 			if low:find("trading", 1, true) and (low:find("request", 1, true) or low:find("created", 1, true) or low:find("incoming", 1, true) or low:find("invite", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
@@ -1985,6 +1991,7 @@ end
 -- ВЫСТАВЛЕНИЕ ЛОТОВ И РУЧНОЕ ОБНОВЛЕНИЕ RAP
 -- ============================================================================
 local activeStacks = {}
+local failedSkipCooldowns = {}
 local PendingPriceFile = "ps99_pending_prices_v1.json"
 local NotifiedMissingPriceKeys = {}
 
@@ -2103,7 +2110,7 @@ end
 local function IsNonStackableItem(category, itemData)
 	local cat = NormalizeCategory(category)
 	if cat == "Pet" then return true end
-	local idStr = tostring((type(itemData) == "table" and (itemData.id or itemData.Name)) or ""):lower()
+	local idStr = string.lower(tostring((type(itemData) == "table" and (itemData.id or itemData.Name)) or ""))
 	return idStr:find("huge", 1, true) or idStr:find("titanic", 1, true) or idStr:find("gargantuan", 1, true)
 end
 
@@ -2303,6 +2310,7 @@ local function ProcessSellingCycle()
 
 					local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
 					if created then
+						failedSkipCooldowns[sKey] = nil
 						activeStacks[sKey] = {
 							uid = usedUid,
 							uids = st.uids,
@@ -2319,23 +2327,28 @@ local function ProcessSellingCycle()
 						PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (uid=%s, amt=%d)", st.name, tostring(st.firstUid), targetAmt))
 					end
 				elseif not prev then
-					handledAny = true
-					ClearDuplicateStackEntries(sKey, st)
-					local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
-					if created then
-						activeStacks[sKey] = {
-							uid = usedUid,
-							uids = st.uids,
-							amount = usedAmt,
-							price = sellPrice,
-							name = st.name,
-							cat = cat,
-						}
-						SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
-						PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
-						task.wait(0.3)
-					else
-						PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, price=%s)", st.name, tostring(st.firstUid), Suffix(sellPrice)))
+					local cdUntil = failedSkipCooldowns[sKey] or 0
+					if os.clock() >= cdUntil then
+						handledAny = true
+						ClearDuplicateStackEntries(sKey, st)
+						local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
+						if created then
+							failedSkipCooldowns[sKey] = nil
+							activeStacks[sKey] = {
+								uid = usedUid,
+								uids = st.uids,
+								amount = usedAmt,
+								price = sellPrice,
+								name = st.name,
+								cat = cat,
+							}
+							SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
+							PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
+							task.wait(0.3)
+						else
+							failedSkipCooldowns[sKey] = os.clock() + 30
+							PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, price=%s)", st.name, tostring(st.firstUid), Suffix(sellPrice)))
+						end
 					end
 				end
 			elseif rule and (not sellPrice or sellPrice <= 0) then
