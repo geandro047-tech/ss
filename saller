@@ -4,7 +4,7 @@
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH" -- Вставь ссылку вида "https://discord.com/api/webhooks/..."
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.2 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
+-- PS99 BOOTH SELLER v4.3 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
 -- ============================================================================
 local SCRIPT_VERSION = "v4.2 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
@@ -162,6 +162,7 @@ local MarketUI = { Built = false, RefreshSearch = nil }
 
 local LastPeriodicHopAt = os.clock()
 local PendingPostTradeHopAt = nil
+local JustTradedItemKeys = {}
 
 local function Track(conn)
 	if conn and type(conn.Disconnect) == "function" then
@@ -1819,7 +1820,7 @@ end
 
 local function MarkInventoryDelta(beforeSnapshot, partnerUid)
 	local afterSnapshot = CaptureInventorySnapshot()
-	local addedCount, addedNames = 0, {}
+	local addedCount, addedNames, toSellNames = 0, {}, {}
 	for uid, after in pairs(afterSnapshot) do
 		local before = beforeSnapshot[uid]
 		local isNew = before == nil
@@ -1830,11 +1831,26 @@ local function MarkInventoryDelta(beforeSnapshot, partnerUid)
 			LockPriceForItem(after.name, after.category, after.rawData, false)
 			addedCount += 1
 			addedNames[#addedNames + 1] = string.format("%s x%d", after.name, math.max(1, deltaAmt))
+
+			local normKey = NormalizeName(after.name)
+			local rule = ResolveSellRule(after.name, after.category, after.rawData)
+			local price = ComputeListingPrice(after.name, after.category, after.rawData)
+			if rule and price and price > 0 then
+				JustTradedItemKeys[normKey] = true
+				toSellNames[#toSellNames + 1] = string.format("%s (%s)", after.name, Suffix(price))
+			end
 		end
 	end
 	if addedCount > 0 then
 		SaveSellerNow(true)
-		pcall(RebuildSellList)
+		pcall(function() RebuildSellList() end)
+		if MarketUI.Built and type(MarketUI.RefreshSearch) == "function" then
+			pcall(function() MarketUI:RefreshSearch() end)
+		end
+		RequestUiRefresh(true)
+		if #toSellNames > 0 then
+			PushLog("TRADE-SELL", "В список на выставление: " .. table.concat(toSellNames, ", "))
+		end
 	end
 	return addedCount, addedNames
 end
@@ -1945,6 +1961,8 @@ local function SendTradeConfirmStep(tradeId)
 	return sent
 end
 
+local ProcessSellingCycle
+
 local function RunTradeSessionLoop(partnerUid, tradeId)
 	if TradeBusy then
 		if tradeId ~= nil then ActiveTradeId = tradeId end
@@ -2049,6 +2067,10 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	SelfConfirmedSent = false
 	TradeBusy = false
 	SyncSellerBridge()
+
+	if addedCount > 0 and type(ProcessSellingCycle) == "function" then
+		task.spawn(ProcessSellingCycle)
+	end
 end
 
 local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
@@ -2501,17 +2523,15 @@ end
 local function TryCreateStackListing(st, sellPrice)
 	local candidateUids = {}
 	local seen = {}
-	if st.firstUid ~= nil then
-		local su = tostring(st.firstUid)
-		seen[su] = true
-		candidateUids[#candidateUids + 1] = st.firstUid
-	end
 	for _, u in ipairs(st.uids or {}) do
 		local su = tostring(u)
 		if not seen[su] then
 			seen[su] = true
 			candidateUids[#candidateUids + 1] = u
 		end
+	end
+	if st.firstUid ~= nil and not seen[tostring(st.firstUid)] then
+		candidateUids[#candidateUids + 1] = st.firstUid
 	end
 
 	for _, uid in ipairs(candidateUids) do
@@ -2577,7 +2597,7 @@ local function ManualRefreshRapAndRelist()
 	Busy = false
 end
 
-local function ProcessSellingCycle()
+ProcessSellingCycle = function()
 	if Busy or not Alive or Hopping or SellerState.paused then return end
 
 	if not EnsureInValidPlazaServer() then
@@ -2606,6 +2626,8 @@ local function ProcessSellingCycle()
 
 		for sKey, st in pairs(stacks) do
 			if not Alive or SellerState.paused or TradeBusy or IsTradeGuiVisible() then break end
+			local normNameKey = NormalizeName(st.name)
+			local isFreshFromTrade = JustTradedItemKeys[normNameKey] == true
 			local rule, cat = ResolveSellRule(st.name, st.category, st.sampleData)
 			local sellPrice, rap = ComputeListingPrice(st.name, st.category, st.sampleData)
 
@@ -2623,6 +2645,7 @@ local function ProcessSellingCycle()
 					local usedUid, usedAmt, created, triedCount = TryCreateStackListing(st, sellPrice)
 					if created then
 						failedSkipCooldowns[sKey] = nil
+						JustTradedItemKeys[normNameKey] = nil
 						activeStacks[sKey] = {
 							uid = usedUid,
 							uids = st.uids,
@@ -2641,7 +2664,7 @@ local function ProcessSellingCycle()
 					end
 				elseif not prev then
 					local cdUntil = failedSkipCooldowns[sKey] or 0
-					if os.clock() >= cdUntil then
+					if isFreshFromTrade or os.clock() >= cdUntil then
 						handledAny = true
 						ClearDuplicateStackEntries(sKey, st)
 						if st.allowRelist then
@@ -2650,6 +2673,7 @@ local function ProcessSellingCycle()
 						local usedUid, usedAmt, created, triedCount = TryCreateStackListing(st, sellPrice)
 						if created then
 							failedSkipCooldowns[sKey] = nil
+							JustTradedItemKeys[normNameKey] = nil
 							activeStacks[sKey] = {
 								uid = usedUid,
 								uids = st.uids,
@@ -2681,7 +2705,13 @@ local function ProcessSellingCycle()
 			end
 		end
 
-		if handledAny then SaveSellerNow(true) end
+		if handledAny then
+			SaveSellerNow(true)
+			pcall(function() RebuildSellList() end)
+			if MarketUI.Built and type(MarketUI.RefreshSearch) == "function" then
+				pcall(function() MarketUI:RefreshSearch() end)
+			end
+		end
 		SetStatus(string.format("Seller активен | Стенд открыт | Свободно слотов: %d/%d", EstimateCurrentFreeSlots(), GetServerMaxPlayers()))
 	end)
 	Busy = false
