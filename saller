@@ -10,7 +10,7 @@ local SCRIPT_VERSION = "v5 Seller Account Bound"
 -- ACCOUNT BINDING: укажи UserId аккаунта, на котором должен работать Seller.
 -- 0 = безопасно отключить скрипт, пока UserId не задан.
 -- В Sniper нужно указать ДРУГОЙ UserId.
-local TARGET_USER_ID = 1201012656 -- Seller: SNiPEGODFREEgedrt
+local TARGET_USER_ID = 12101012656 -- Seller: SNiPEGODFREEgedrt
 local ACCOUNT_ROLE_NAME = "SELLER"
 -- Жёсткая связка: принимать трейды только от указанного Sniper UserId.
 local LINKED_SNIPER_USER_IDS = { [12094900053] = true }
