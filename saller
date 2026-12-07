@@ -4,12 +4,12 @@
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH" -- Вставь ссылку вида "https://discord.com/api/webhooks/..."
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.4 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
+-- PS99 BOOTH SELLER v4.5 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.4 Seller Full"
+local SCRIPT_VERSION = "v4.5 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
-local SCAN_INTERVAL = 1.6
+local SCAN_INTERVAL = 1.8
 local MAX_SELLER_LOG = 200
 local MIN_FREE_SLOTS_TARGET = 4
 local MIN_ONLINE_PLAYERS = 5
@@ -700,20 +700,6 @@ local function SendSaleDiscordWebhook(itemName, qty, gainedAmount)
 		image = { url = imgUrl },
 	}
 
-	task.spawn(function()
-		PostDiscordJson({ embeds = { embed } })
-	end)
-end
-
-local function SendErrorDiscordWebhook(sourceTag, errText)
-	if SellerState.notifyErrors ~= true then return end
-	local embed = {
-		title = "seller alert",
-		description = string.format("❗ **%s:** `%s`", tostring(sourceTag or "Seller"), tostring(errText or "Alert")),
-		color = 15158332,
-		timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-		thumbnail = { url = "https://www.roblox.com/Thumbs/Asset.ashx?width=420&height=420&assetId=15502339080" },
-	}
 	task.spawn(function()
 		PostDiscordJson({ embeds = { embed } })
 	end)
@@ -2392,10 +2378,14 @@ local function RemoveSingleListingUid(uid)
 	if uid == nil then return false end
 	local sUid = tostring(uid)
 	if sUid == "" then return false end
+	if os.clock() < RateLimitUntil then
+		task.wait(math.min(2.5, RateLimitUntil - os.clock()))
+	end
 	if Remotes.RemoveListing then
 		local ok, res = pcall(function()
 			return Remotes.RemoveListing:InvokeServer(sUid)
 		end)
+		task.wait(0.8)
 		if ok and res ~= false then
 			return true
 		end
@@ -2413,7 +2403,7 @@ local function RemoveStackListing(prev, st)
 		tried[su] = true
 		if RemoveSingleListingUid(su) then
 			removedAny = true
-			task.wait(0.35)
+			task.wait(0.4)
 		end
 	end
 
@@ -2423,14 +2413,11 @@ local function RemoveStackListing(prev, st)
 			rm(u)
 		end
 	end
-	if type(st) == "table" then
+	if type(st) == "table" and not prev then
 		rm(st.firstUid)
 		for _, u in ipairs(st.uids or {}) do
 			rm(u)
 		end
-	end
-	if removedAny then
-		task.wait(0.35)
 	end
 	return removedAny
 end
@@ -2444,19 +2431,20 @@ local function InvokeCreateListing(uid, price, amount)
 	if nPrice <= 0 then return nil, nil end
 
 	if os.clock() < RateLimitUntil then
-		task.wait(math.min(1.5, RateLimitUntil - os.clock()))
+		task.wait(math.min(2.5, RateLimitUntil - os.clock()))
 	end
 
 	if Remotes.CreateListing then
 		local ok, r1, r2 = pcall(function()
 			return Remotes.CreateListing:InvokeServer(sUid, nPrice, nAmt)
 		end)
+		task.wait(0.9)
 		if ok and r1 ~= false then
 			return r1 or true, r2
 		end
 		local errMsg = tostring(r2 or r1 or "")
 		if errMsg:lower():find("too fast", 1, true) then
-			RateLimitUntil = os.clock() + 1.4
+			RateLimitUntil = os.clock() + 2.5
 		end
 		return nil, errMsg
 	end
@@ -2471,17 +2459,9 @@ local function FreeOneBoothSlotForNewItem(protectKey)
 				if RemoveStackListing(entry, nil) then
 					PushLog("SLOT-FREE", "Освободил слот снятием лота: " .. tostring(entry.name))
 					activeStacks[k] = nil
+					task.wait(0.6)
 					return true
 				end
-			end
-		end
-	end
-	for k, entry in pairs(activeStacks) do
-		if k ~= protectKey and type(entry) == "table" then
-			if RemoveStackListing(entry, nil) then
-				PushLog("SLOT-FREE", "Освободил слот снятием лота: " .. tostring(entry.name))
-				activeStacks[k] = nil
-				return true
 			end
 		end
 	end
@@ -2580,7 +2560,7 @@ local function ClearDuplicateStackEntries(targetKey, st)
 	local targetNorm = NormalizeName(st.name)
 	for k, entry in pairs(activeStacks) do
 		if k ~= targetKey and NormalizeName(entry.name) == targetNorm then
-			RemoveStackListing(entry, st)
+			RemoveStackListing(entry, nil)
 			activeStacks[k] = nil
 		end
 	end
@@ -2601,34 +2581,41 @@ local function TryCreateStackListing(st, sellPrice)
 	end
 
 	local lastReason = ""
+	local maxListingsHit = false
+
 	for _, uid in ipairs(candidateUids) do
 		local created, reason = InvokeCreateListing(uid, sellPrice, st.totalAmount)
 		if created then
-			return uid, st.totalAmount, created, #candidateUids, ""
+			return uid, st.totalAmount, created, #candidateUids, "", false
 		end
 		lastReason = tostring(reason or "")
 		if lastReason:lower():find("max amount of listings", 1, true) then
+			maxListingsHit = true
 			if FreeOneBoothSlotForNewItem(st.key) then
 				created, reason = InvokeCreateListing(uid, sellPrice, st.totalAmount)
 				if created then
-					return uid, st.totalAmount, created, #candidateUids, ""
+					return uid, st.totalAmount, created, #candidateUids, "", false
 				end
 				lastReason = tostring(reason or "")
 			end
 		end
 	end
 
-	if st.totalAmount > 1 then
+	if not maxListingsHit and st.totalAmount > 1 then
 		for _, uid in ipairs(candidateUids) do
 			local createdOne, reasonOne = InvokeCreateListing(uid, sellPrice, 1)
 			if createdOne then
-				return uid, 1, createdOne, #candidateUids, ""
+				return uid, 1, createdOne, #candidateUids, "", false
 			end
 			lastReason = tostring(reasonOne or lastReason)
+			if lastReason:lower():find("max amount of listings", 1, true) then
+				maxListingsHit = true
+				break
+			end
 		end
 	end
 
-	return nil, 0, nil, #candidateUids, lastReason
+	return nil, 0, nil, #candidateUids, lastReason, maxListingsHit
 end
 
 local function ManualRefreshRapAndRelist()
@@ -2647,7 +2634,7 @@ local function ManualRefreshRapAndRelist()
 				if freshPrice and freshPrice > 0 then
 					ClearWaitingForPrice(st.name)
 					ClearDuplicateStackEntries(sKey, st)
-					RemoveStackListing(prev, st)
+					RemoveStackListing(prev, nil)
 					local usedUid, usedAmt, created = TryCreateStackListing(st, freshPrice)
 					if created then
 						activeStacks[sKey] = {
@@ -2661,7 +2648,7 @@ local function ManualRefreshRapAndRelist()
 						relistedCount += 1
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
 						PushLog("MANUAL-RAP", string.format("%s x%d -> %s (RAP %s)", st.name, usedAmt, Suffix(freshPrice), Suffix(freshRap)))
-						task.wait(0.35)
+						task.wait(0.6)
 					end
 				else
 					RegisterWaitingForPrice(st, cat)
@@ -2713,42 +2700,42 @@ ProcessSellingCycle = function()
 				ClearWaitingForPrice(st.name)
 				local prev = activeStacks[sKey]
 				local targetAmt = st.totalAmount
+				local prevAmt = prev and (tonumber(prev.amount) or 1) or 0
 				local uidChanged = prev and (tostring(prev.uid) ~= tostring(st.firstUid))
 
-				if prev and st.allowRelist and (prev.amount ~= targetAmt or uidChanged) then
-					handledAny = true
-					ClearDuplicateStackEntries(sKey, st)
-					RemoveStackListing(prev, st)
+				if prev and st.allowRelist and (prevAmt < targetAmt or uidChanged) then
+					local cdUntil = failedSkipCooldowns[sKey] or 0
+					if isFreshFromTrade or os.clock() >= cdUntil then
+						handledAny = true
+						ClearDuplicateStackEntries(sKey, st)
+						RemoveStackListing(prev, nil)
 
-					local usedUid, usedAmt, created, triedCount, failReason = TryCreateStackListing(st, sellPrice)
-					if created then
-						failedSkipCooldowns[sKey] = nil
-						JustTradedItemKeys[normNameKey] = nil
-						activeStacks[sKey] = {
-							uid = usedUid,
-							uids = st.uids,
-							amount = usedAmt,
-							price = sellPrice,
-							name = st.name,
-							cat = cat,
-						}
-						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
-						PushLog("RELIST", string.format("%s: снят -> выставлен x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
-						task.wait(0.35)
-					else
-						activeStacks[sKey] = nil
-						failedSkipCooldowns[sKey] = os.clock() + 30
-						PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (amt=%d, uids=%d, %s)", st.name, targetAmt, triedCount or 0, tostring(failReason or "")))
+						local usedUid, usedAmt, created, triedCount, failReason, isMaxLimit = TryCreateStackListing(st, sellPrice)
+						if created then
+							failedSkipCooldowns[sKey] = nil
+							JustTradedItemKeys[normNameKey] = nil
+							activeStacks[sKey] = {
+								uid = usedUid,
+								uids = st.uids,
+								amount = usedAmt,
+								price = sellPrice,
+								name = st.name,
+								cat = cat,
+							}
+							SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
+							PushLog("RELIST", string.format("%s: снят -> выставлен x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
+							task.wait(0.6)
+						else
+							failedSkipCooldowns[sKey] = os.clock() + (isMaxLimit and 45 or 25)
+							PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (amt=%d, uids=%d, %s)", st.name, targetAmt, triedCount or 0, tostring(failReason or "")))
+						end
 					end
 				elseif not prev then
 					local cdUntil = failedSkipCooldowns[sKey] or 0
 					if isFreshFromTrade or os.clock() >= cdUntil then
 						handledAny = true
 						ClearDuplicateStackEntries(sKey, st)
-						if st.allowRelist then
-							RemoveStackListing(nil, st)
-						end
-						local usedUid, usedAmt, created, triedCount, failReason = TryCreateStackListing(st, sellPrice)
+						local usedUid, usedAmt, created, triedCount, failReason, isMaxLimit = TryCreateStackListing(st, sellPrice)
 						if created then
 							failedSkipCooldowns[sKey] = nil
 							JustTradedItemKeys[normNameKey] = nil
@@ -2762,9 +2749,9 @@ ProcessSellingCycle = function()
 							}
 							SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
 							PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
-							task.wait(0.35)
+							task.wait(0.6)
 						else
-							failedSkipCooldowns[sKey] = os.clock() + 30
+							failedSkipCooldowns[sKey] = os.clock() + (isMaxLimit and 45 or 25)
 							PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, amt=%d, price=%s, %s)", st.name, tostring(st.firstUid), targetAmt, Suffix(sellPrice), tostring(failReason or "")))
 						end
 					end
@@ -2775,10 +2762,10 @@ ProcessSellingCycle = function()
 				local prev = activeStacks[sKey]
 				if prev then
 					handledAny = true
-					RemoveStackListing(prev, st)
+					RemoveStackListing(prev, nil)
 					activeStacks[sKey] = nil
 					PushLog("UNLIST", "Снят с продажи (исключён): " .. tostring(st.name))
-					task.wait(0.35)
+					task.wait(0.5)
 				end
 			end
 		end
