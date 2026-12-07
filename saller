@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v3.5 Seller Fixed"
+local SCRIPT_VERSION = "v3.6 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -2165,6 +2165,7 @@ local function RemoveStackListing(prev, st)
 		if tried[su] then return end
 		tried[su] = true
 		InvokeRemoveListing(u)
+		task.wait(0.08)
 	end
 
 	if type(prev) == "table" then
@@ -2208,7 +2209,7 @@ local function TryCreateStackListing(st, sellPrice)
 		end
 	end
 
-	return nil, 0, nil
+	return nil, 0, nil, #candidateUids
 end
 
 local function ManualRefreshRapAndRelist()
@@ -2228,7 +2229,7 @@ local function ManualRefreshRapAndRelist()
 					ClearWaitingForPrice(st.name)
 					ClearDuplicateStackEntries(sKey, st)
 					RemoveStackListing(prev, st)
-					task.wait(0.4)
+					task.wait(0.5)
 					local usedUid, usedAmt, created = TryCreateStackListing(st, freshPrice)
 					if created then
 						activeStacks[sKey] = {
@@ -2298,9 +2299,10 @@ local function ProcessSellingCycle()
 					handledAny = true
 					ClearDuplicateStackEntries(sKey, st)
 					RemoveStackListing(prev, st)
-					task.wait(0.45)
+					activeStacks[sKey] = nil
+					task.wait(0.5)
 
-					local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
+					local usedUid, usedAmt, created, triedCount = TryCreateStackListing(st, sellPrice)
 					if created then
 						failedSkipCooldowns[sKey] = nil
 						activeStacks[sKey] = {
@@ -2315,8 +2317,8 @@ local function ProcessSellingCycle()
 						PushLog("RELIST", string.format("%s: снят -> выставлен x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
 					else
-						activeStacks[sKey] = nil
-						PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (uid=%s, amt=%d)", st.name, tostring(st.firstUid), targetAmt))
+						failedSkipCooldowns[sKey] = os.clock() + 30
+						PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (amt=%d, uids=%d)", st.name, targetAmt, triedCount or 0))
 					end
 				elseif not prev then
 					local cdUntil = failedSkipCooldowns[sKey] or 0
@@ -2325,9 +2327,9 @@ local function ProcessSellingCycle()
 						ClearDuplicateStackEntries(sKey, st)
 						if st.allowRelist then
 							RemoveStackListing(nil, st)
-							task.wait(0.25)
+							task.wait(0.35)
 						end
-						local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
+						local usedUid, usedAmt, created, triedCount = TryCreateStackListing(st, sellPrice)
 						if created then
 							failedSkipCooldowns[sKey] = nil
 							activeStacks[sKey] = {
@@ -2343,7 +2345,7 @@ local function ProcessSellingCycle()
 							task.wait(0.3)
 						else
 							failedSkipCooldowns[sKey] = os.clock() + 30
-							PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, price=%s)", st.name, tostring(st.firstUid), Suffix(sellPrice)))
+							PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, amt=%d, uids=%d, price=%s)", st.name, tostring(st.firstUid), targetAmt, triedCount or 0, Suffix(sellPrice)))
 						end
 					end
 				end
