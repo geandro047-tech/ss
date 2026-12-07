@@ -4,9 +4,9 @@
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH" -- Вставь ссылку вида "https://discord.com/api/webhooks/..."
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.1 FULL (SAFE EXECUTOR + REHOP + PAYOUTS + WEBHOOK)
+-- PS99 BOOTH SELLER v4.2 FULL (SAFE EXECUTOR + GEM PAYOUT FIX + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.1 Seller Full"
+local SCRIPT_VERSION = "v4.2 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -907,14 +907,16 @@ end
 local function PrepareGemPayoutQueueIfNeeded()
 	local threshold = tonumber(SellerState.gemPayoutThreshold) or DEFAULT_GEM_PAYOUT_THRESHOLD
 	local profit = tonumber(SellerState.accumulatedGemsProfit) or 0
-	if profit < threshold or #PendingPayoutsQueue > 0 then return end
+	local bal = GetCurrentDiamondsBalance()
+	local payoutAmount = math.max(profit, (bal >= threshold) and bal or 0)
+	if payoutAmount < threshold or #PendingPayoutsQueue > 0 then return end
 
 	local targets = GetTargetSnipersForPayout()
 	if #targets == 0 then return end
 
 	if SellerState.sniperCount == 2 and #targets >= 2 then
-		local part1 = math.floor(profit / 2)
-		local part2 = profit - part1
+		local part1 = math.floor(payoutAmount / 2)
+		local part2 = payoutAmount - part1
 		if part1 > 0 then
 			PendingPayoutsQueue[#PendingPayoutsQueue + 1] = { targetUid = targets[1].userId, amount = part1, slot = 1 }
 		end
@@ -922,12 +924,12 @@ local function PrepareGemPayoutQueueIfNeeded()
 			PendingPayoutsQueue[#PendingPayoutsQueue + 1] = { targetUid = targets[2].userId, amount = part2, slot = 2 }
 		end
 	else
-		PendingPayoutsQueue[#PendingPayoutsQueue + 1] = { targetUid = targets[1].userId, amount = profit, slot = 1 }
+		PendingPayoutsQueue[#PendingPayoutsQueue + 1] = { targetUid = targets[1].userId, amount = payoutAmount, slot = 1 }
 	end
 
 	SyncSellerBridge()
-	PushLog("PAYOUT-READY", string.format("Накоплено %s (порог %s) -> в очереди выплат %d снайпер(а)",
-		Suffix(profit), Suffix(threshold), #PendingPayoutsQueue))
+	PushLog("PAYOUT-READY", string.format("К выплате %s (порог %s, баланс %s) -> %d снайпер(а)",
+		Suffix(payoutAmount), Suffix(threshold), Suffix(bal), #PendingPayoutsQueue))
 end
 
 local function GetPendingPayoutForPartner(partnerUid)
@@ -1213,6 +1215,7 @@ local Remotes = {
 	RemoveListing = FindRemoteExactOrPattern({ "Booths_RemoveListing" }, { "booths_removelisting", "removelisting" }),
 	TradeRequest = FindRemoteExactOrPattern({ "Server: Trading: Request", "Trading: Request" }, { "trading: request", "trading_request", "trading/request" }),
 	TradeAccept = FindRemoteExactOrPattern({ "Server: Trading: Accept", "Trading: Accept", "Server: Trading: Incoming" }, { "trading: accept", "trading: incoming", "accept trade" }),
+	TradeSetDiamonds = FindRemoteExactOrPattern({ "Server: Trading: Set Diamonds", "Trading: Set Diamonds" }, { "trading: set diamonds", "set diamonds", "setdiamonds", "trading: set gem" }),
 	TradeSetReady = FindRemoteExactOrPattern({ "Server: Trading: Set Ready", "Trading: Set Ready" }, { "trading: set ready", "set ready", "setready" }),
 	TradeSetConfirmed = FindRemoteExactOrPattern({ "Server: Trading: Set Confirmed", "Trading: Set Confirmed" }, { "trading: set confirmed", "set confirmed", "setconfirmed" }),
 	TradeAlive = FindRemoteExactOrPattern({ "Server: Trading: Alive", "Trading: Alive" }, { "trading: alive" }),
@@ -1888,6 +1891,40 @@ local function MarkInventoryDelta(beforeSnapshot, partnerUid)
 	return addedCount, addedNames
 end
 
+local function TrySetDiamondsInTradeGui(amt)
+	if not LocalPlayer then return false end
+	local okPg, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+	if not okPg or not pg then return false end
+	local filled = false
+	for _, desc in ipairs(pg:GetDescendants()) do
+		if typeof(desc) == "Instance" and desc:IsA("TextBox") then
+			local lowName = SafeGetName(desc):lower()
+			local nearTrade = false
+			local anc = desc.Parent
+			for _ = 1, 6 do
+				if typeof(anc) ~= "Instance" then break end
+				if SafeGetName(anc):lower():find("trade", 1, true) then
+					nearTrade = true
+					break
+				end
+				anc = anc.Parent
+			end
+			if nearTrade and (lowName:find("diamond", 1, true) or lowName:find("gem", 1, true) or lowName:find("amount", 1, true) or lowName:find("input", 1, true)) then
+				pcall(function()
+					desc:CaptureFocus()
+					desc.Text = tostring(amt)
+					if type(firesignal) == "function" then
+						firesignal(desc.FocusLost, true)
+					end
+					desc:ReleaseFocus()
+				end)
+				filled = true
+			end
+		end
+	end
+	return filled
+end
+
 local function TryOfferPendingGemsInTrade(tradeId, partnerUid)
 	local payout, idx = GetPendingPayoutForPartner(partnerUid)
 	if not payout or not idx then return false end
@@ -1896,14 +1933,20 @@ local function TryOfferPendingGemsInTrade(tradeId, partnerUid)
 
 	local offered = false
 	if TradingCmds then
-		for _, fnName in ipairs({ "SetDiamonds", "AddDiamonds", "OfferDiamonds", "SetGems" }) do
+		for _, fnName in ipairs({ "SetDiamonds", "AddDiamonds", "OfferDiamonds", "SetGems", "SetCurrency" }) do
 			local fn = rawget(TradingCmds, fnName)
 			if type(fn) == "function" then
-				pcall(fn, TradingCmds, amt)
-				pcall(fn, amt)
-				offered = true
+				local ok1 = pcall(fn, TradingCmds, amt)
+				local ok2 = pcall(fn, amt)
+				if ok1 or ok2 then offered = true end
 			end
 		end
+	end
+	if Remotes.TradeSetDiamonds then
+		if tradeId ~= nil then
+			if FireOrInvoke(Remotes.TradeSetDiamonds, tradeId, amt) then offered = true end
+		end
+		if FireOrInvoke(Remotes.TradeSetDiamonds, amt) then offered = true end
 	end
 	if Network then
 		local okDesc, desc = pcall(function() return Network:GetDescendants() end)
@@ -1911,7 +1954,9 @@ local function TryOfferPendingGemsInTrade(tradeId, partnerUid)
 			for _, inst in ipairs(desc) do
 				if typeof(inst) == "Instance" and (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")) then
 					local low = SafeGetName(inst):lower()
-					if low:find("trade", 1, true) and (low:find("diamond", 1, true) or low:find("gem", 1, true) or low:find("offer", 1, true)) then
+					if (low:find("trade", 1, true) or low:find("trading", 1, true)) and (
+						low:find("diamond", 1, true) or low:find("gem", 1, true) or low:find("currency", 1, true) or low:find("offer", 1, true)
+					) then
 						if tradeId ~= nil then FireOrInvoke(inst, tradeId, amt) end
 						FireOrInvoke(inst, amt)
 						offered = true
@@ -1919,6 +1964,9 @@ local function TryOfferPendingGemsInTrade(tradeId, partnerUid)
 				end
 			end
 		end
+	end
+	if TrySetDiamondsInTradeGui(amt) then
+		offered = true
 	end
 
 	if offered then
@@ -1995,6 +2043,7 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	local lastAliveAt = 0
 	local lastReadyTryAt = 0
 	local lastConfirmTryAt = 0
+	local lastGemOfferAt = 0
 	local gemsOffered = false
 
 	PushLog("TRADE", string.format("Сессия трейда с %s (id=%s)", tostring(partnerUid), tostring(ActiveTradeId or "gui/auto")))
@@ -2004,8 +2053,11 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 			LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + 15)
 			local guiOpen = IsTradeGuiVisible()
 
-			if not gemsOffered and (guiOpen or ActiveTradeId ~= nil) then
-				gemsOffered = TryOfferPendingGemsInTrade(ActiveTradeId, partnerUid)
+			if (guiOpen or ActiveTradeId ~= nil) and (os.clock() - lastGemOfferAt) >= 1.5 then
+				lastGemOfferAt = os.clock()
+				if TryOfferPendingGemsInTrade(ActiveTradeId, partnerUid) then
+					gemsOffered = true
+				end
 			end
 
 			if ActiveTradeId and Remotes.TradeAlive and (os.clock() - lastAliveAt) >= 0.9 then
