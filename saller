@@ -6,7 +6,7 @@ local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/157930888642547731
 -- ============================================================================
 -- PS99 BOOTH SELLER v4.3 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.2 Seller Full"
+local SCRIPT_VERSION = "v4.3 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.6
@@ -163,6 +163,7 @@ local MarketUI = { Built = false, RefreshSearch = nil }
 local LastPeriodicHopAt = os.clock()
 local PendingPostTradeHopAt = nil
 local JustTradedItemKeys = {}
+local RateLimitUntil = 0
 
 local function Track(conn)
 	if conn and type(conn.Disconnect) == "function" then
@@ -704,12 +705,6 @@ local function SendSaleDiscordWebhook(itemName, qty, gainedAmount)
 	end)
 end
 
-local function SendTradeReceivedDiscordWebhook()
-end
-
-local function SendUnknownPriceDiscordWebhook()
-end
-
 local function SendErrorDiscordWebhook(sourceTag, errText)
 	if SellerState.notifyErrors ~= true then return end
 	local embed = {
@@ -1121,7 +1116,7 @@ local function EnsureInValidPlazaServer()
 end
 
 -- ============================================================================
--- РЕМОУТЫ И МОДУЛИ PS99 (ТОЧНЫЕ ВЫЗОВЫ ИЗ ХУКА)
+-- РЕМОУТЫ И МОДУЛИ PS99
 -- ============================================================================
 local Library = ReplicatedStorage and (ReplicatedStorage:FindFirstChild("Library") or ReplicatedStorage:WaitForChild("Library", 20))
 local ClientLib = Library and (Library:FindFirstChild("Client") or Library:WaitForChild("Client", 20))
@@ -1185,13 +1180,13 @@ local Remotes = {
 	RestoreBooth = FindRemoteExactOrPattern({ "Booths_Restore" }, { "booths_restore" }),
 	CreateListing = FindRemoteExactOrPattern({ "Booths_CreateListing" }, { "booths_createlisting", "createlisting" }),
 	RemoveListing = FindRemoteExactOrPattern({ "Booths_RemoveListing" }, { "booths_removelisting", "removelisting" }),
-	TradeRequest = FindRemoteExactOrPattern({ "Server: Trading: Request", "Trading: Request" }, { "trading: request", "trading_request", "trading/request" }),
-	TradeAccept = FindRemoteExactOrPattern({ "Server: Trading: Accept", "Trading: Accept", "Server: Trading: Incoming" }, { "trading: accept", "trading: incoming", "accept trade" }),
-	TradeSetDiamonds = FindRemoteExactOrPattern({ "Server: Trading: Set Diamonds", "Trading: Set Diamonds" }, { "trading: set diamonds", "set diamonds", "setdiamonds" }),
-	TradeSetReady = FindRemoteExactOrPattern({ "Server: Trading: Set Ready", "Trading: Set Ready" }, { "trading: set ready", "set ready", "setready" }),
-	TradeSetConfirmed = FindRemoteExactOrPattern({ "Server: Trading: Set Confirmed", "Trading: Set Confirmed" }, { "trading: set confirmed", "set confirmed", "setconfirmed" }),
-	TradeAlive = FindRemoteExactOrPattern({ "Server: Trading: Alive", "Trading: Alive" }, { "trading: alive" }),
-	TradeDecline = FindRemoteExactOrPattern({ "Server: Trading: Decline", "Server: Trading: Reject" }, { "trading: decline", "trading: reject" }),
+	TradeRequest = FindRemoteExactOrPattern({ "Server: Trading: Request", "Trading: Request", "Trading_Request" }, { "trading: request", "trading_request", "trading/request", "trading request" }),
+	TradeAccept = FindRemoteExactOrPattern({ "Server: Trading: Accept", "Trading: Accept", "Trading_Accept", "Server: Trading: Incoming" }, { "trading: accept", "trading_accept", "trading: incoming", "accept trade" }),
+	TradeSetDiamonds = FindRemoteExactOrPattern({ "Server: Trading: Set Diamonds", "Trading: Set Diamonds", "Trading_SetDiamonds" }, { "trading: set diamonds", "set diamonds", "setdiamonds" }),
+	TradeSetReady = FindRemoteExactOrPattern({ "Server: Trading: Set Ready", "Trading: Set Ready", "Trading_SetReady" }, { "trading: set ready", "set ready", "setready" }),
+	TradeSetConfirmed = FindRemoteExactOrPattern({ "Server: Trading: Set Confirmed", "Trading: Set Confirmed", "Trading_SetConfirmed" }, { "trading: set confirmed", "set confirmed", "setconfirmed" }),
+	TradeAlive = FindRemoteExactOrPattern({ "Server: Trading: Alive", "Trading: Alive", "Trading_Alive" }, { "trading: alive" }),
+	TradeDecline = FindRemoteExactOrPattern({ "Server: Trading: Decline", "Trading: Decline", "Trading_Decline" }, { "trading: decline", "trading: reject" }),
 }
 
 local function FireOrInvoke(remote, ...)
@@ -1711,10 +1706,10 @@ local function ExtractSenderUserId(val)
 	elseif typeof(val) == "Instance" and val:IsA("Player") then
 		return val.UserId
 	elseif type(val) == "table" then
-		local pl = rawget(val, "Player") or rawget(val, "Sender") or rawget(val, "User") or rawget(val, "From") or rawget(val, "Target") or rawget(val, "Owner") or rawget(val, "Initiator") or rawget(val, "Partner")
+		local pl = rawget(val, "Player") or rawget(val, "Sender") or rawget(val, "User") or rawget(val, "From") or rawget(val, "Target") or rawget(val, "Owner") or rawget(val, "Initiator") or rawget(val, "Partner") or rawget(val, "player") or rawget(val, "sender") or rawget(val, "user") or rawget(val, "from")
 		if typeof(pl) == "Instance" and pl:IsA("Player") then return pl.UserId end
 		if type(pl) == "number" and pl > 100000 then return math.floor(pl) end
-		for _, k in ipairs({ "UserId", "userId", "PlayerId", "SenderId", "FromId", "PartnerId", "Id", "id" }) do
+		for _, k in ipairs({ "UserId", "userId", "PlayerId", "playerId", "SenderId", "senderId", "FromId", "fromId", "PartnerId", "partnerId", "Id", "id" }) do
 			local direct = rawget(val, k)
 			if direct ~= nil then
 				local num = tonumber(tostring(direct):match("%d+"))
@@ -2073,6 +2068,33 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	end
 end
 
+local function ClickAcceptButtonInTradePrompt()
+	if not LocalPlayer then return false end
+	local okPg, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+	if not okPg or not pg then return false end
+	for _, gui in ipairs(pg:GetChildren()) do
+		if typeof(gui) == "Instance" and gui ~= GuiRoot then
+			local low = SafeGetName(gui):lower()
+			if (low:find("trade", 1, true) or low:find("prompt", 1, true) or low:find("notif", 1, true)) and (gui:IsA("ScreenGui") and gui.Enabled or gui:IsA("GuiObject") and gui.Visible) then
+				for _, btn in ipairs(gui:GetDescendants()) do
+					if typeof(btn) == "Instance" and (btn:IsA("TextButton") or btn:IsA("ImageButton")) and btn.Visible then
+						local bName = SafeGetName(btn):lower()
+						local bText = btn:IsA("TextButton") and tostring(btn.Text or ""):lower() or ""
+						if bName:find("accept", 1, true) or bName:find("yes", 1, true) or bText:find("accept", 1, true) or bText:find("прин", 1, true) then
+							if type(firesignal) == "function" then
+								pcall(firesignal, btn.MouseButton1Click)
+								pcall(firesignal, btn.Activated)
+								return true
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
 local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 	local pl = nil
 	if senderUid and Players then
@@ -2115,6 +2137,7 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 			FireOrInvoke(Remotes.TradeAccept, pl.UserId)
 		end
 	end
+	ClickAcceptButtonInTradePrompt()
 end
 
 local function SendFallbackTradeRequestToPlayer(pl)
@@ -2175,11 +2198,11 @@ local function BindTradingListeners()
 	for _, inst in ipairs(desc) do
 		if typeof(inst) == "Instance" and inst:IsA("RemoteEvent") then
 			local low = SafeGetName(inst):lower()
-			if low:find("trading", 1, true) and (low:find("request", 1, true) or low:find("created", 1, true) or low:find("incoming", 1, true) or low:find("invite", 1, true)) then
+			if low:find("trad", 1, true) and (low:find("request", 1, true) or low:find("created", 1, true) or low:find("incoming", 1, true) or low:find("invite", 1, true) or low:find("prompt", 1, true) or low:find("open", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
 					HandleIncomingTradeEvent(a1, a2, a3, a4)
 				end))
-			elseif low:find("trading", 1, true) and (low:find("set ready", 1, true) or low:find("setready", 1, true) or low:find("ready", 1, true)) then
+			elseif low:find("trad", 1, true) and (low:find("set ready", 1, true) or low:find("setready", 1, true) or low:find("ready", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
 					local sid = ExtractTradeSessionId(a1, a2, a3, a4)
 					if sid ~= nil then ActiveTradeId = sid end
@@ -2192,7 +2215,7 @@ local function BindTradingListeners()
 						end
 					end
 				end))
-			elseif low:find("trading", 1, true) and (low:find("set confirmed", 1, true) or low:find("setconfirmed", 1, true) or low:find("confirm", 1, true)) then
+			elseif low:find("trad", 1, true) and (low:find("set confirmed", 1, true) or low:find("setconfirmed", 1, true) or low:find("confirm", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
 					local sid = ExtractTradeSessionId(a1, a2, a3, a4)
 					if sid ~= nil then ActiveTradeId = sid end
@@ -2206,7 +2229,7 @@ local function BindTradingListeners()
 						end
 					end
 				end))
-			elseif low:find("trading", 1, true) and (low:find("destroyed", 1, true) or low:find("executing", 1, true) or low:find("completed", 1, true) or low:find("closed", 1, true)) then
+			elseif low:find("trad", 1, true) and (low:find("destroyed", 1, true) or low:find("executing", 1, true) or low:find("completed", 1, true) or low:find("closed", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function()
 					ActiveTradeId = nil
 					PartnerReady = false
@@ -2263,8 +2286,11 @@ local function RecoverMissingOrStuckTrade()
 	LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, now + TRADE_HOP_GRACE_SECONDS)
 
 	local guiOpen = IsTradeGuiVisible()
-	if guiOpen and not TradeBusy then
-		task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
+	if guiOpen then
+		AcceptIncomingRequestIfPossible(trustedPl.UserId, ActiveTradeId)
+		if not TradeBusy then
+			task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
+		end
 		return
 	end
 
@@ -2379,13 +2405,16 @@ end
 
 local function RemoveStackListing(prev, st)
 	local tried = {}
+	local removedAny = false
 	local function rm(u)
 		if u == nil then return end
 		local su = tostring(u)
 		if su == "" or tried[su] then return end
 		tried[su] = true
-		RemoveSingleListingUid(su)
-		task.wait(0.1)
+		if RemoveSingleListingUid(su) then
+			removedAny = true
+			task.wait(0.35)
+		end
 	end
 
 	if type(prev) == "table" then
@@ -2400,26 +2429,63 @@ local function RemoveStackListing(prev, st)
 			rm(u)
 		end
 	end
-	task.wait(0.25)
+	if removedAny then
+		task.wait(0.35)
+	end
+	return removedAny
 end
 
 -- Строго по логу хука: Booths_CreateListing:InvokeServer(tostring(uid), price, amount)
 local function InvokeCreateListing(uid, price, amount)
-	if not uid or not price or price <= 0 then return nil end
+	if not uid or not price or price <= 0 then return nil, nil end
 	local sUid = tostring(uid)
 	local nPrice = math.floor(tonumber(price) or 0)
 	local nAmt = math.max(1, math.floor(tonumber(amount) or 1))
-	if nPrice <= 0 then return nil end
+	if nPrice <= 0 then return nil, nil end
+
+	if os.clock() < RateLimitUntil then
+		task.wait(math.min(1.5, RateLimitUntil - os.clock()))
+	end
 
 	if Remotes.CreateListing then
-		local ok, res = pcall(function()
+		local ok, r1, r2 = pcall(function()
 			return Remotes.CreateListing:InvokeServer(sUid, nPrice, nAmt)
 		end)
-		if ok and res ~= false then
-			return res or true
+		if ok and r1 ~= false then
+			return r1 or true, r2
+		end
+		local errMsg = tostring(r2 or r1 or "")
+		if errMsg:lower():find("too fast", 1, true) then
+			RateLimitUntil = os.clock() + 1.4
+		end
+		return nil, errMsg
+	end
+	return nil, "no remote"
+end
+
+local function FreeOneBoothSlotForNewItem(protectKey)
+	for k, entry in pairs(activeStacks) do
+		if k ~= protectKey and type(entry) == "table" then
+			local isFresh = JustTradedItemKeys[NormalizeName(entry.name)] == true
+			if not isFresh then
+				if RemoveStackListing(entry, nil) then
+					PushLog("SLOT-FREE", "Освободил слот снятием лота: " .. tostring(entry.name))
+					activeStacks[k] = nil
+					return true
+				end
+			end
 		end
 	end
-	return nil
+	for k, entry in pairs(activeStacks) do
+		if k ~= protectKey and type(entry) == "table" then
+			if RemoveStackListing(entry, nil) then
+				PushLog("SLOT-FREE", "Освободил слот снятием лота: " .. tostring(entry.name))
+				activeStacks[k] = nil
+				return true
+			end
+		end
+	end
+	return false
 end
 
 local function IsNonStackableItem(category, itemData)
@@ -2534,23 +2600,35 @@ local function TryCreateStackListing(st, sellPrice)
 		candidateUids[#candidateUids + 1] = st.firstUid
 	end
 
+	local lastReason = ""
 	for _, uid in ipairs(candidateUids) do
-		local created = InvokeCreateListing(uid, sellPrice, st.totalAmount)
+		local created, reason = InvokeCreateListing(uid, sellPrice, st.totalAmount)
 		if created then
-			return uid, st.totalAmount, created, #candidateUids
+			return uid, st.totalAmount, created, #candidateUids, ""
+		end
+		lastReason = tostring(reason or "")
+		if lastReason:lower():find("max amount of listings", 1, true) then
+			if FreeOneBoothSlotForNewItem(st.key) then
+				created, reason = InvokeCreateListing(uid, sellPrice, st.totalAmount)
+				if created then
+					return uid, st.totalAmount, created, #candidateUids, ""
+				end
+				lastReason = tostring(reason or "")
+			end
 		end
 	end
 
 	if st.totalAmount > 1 then
 		for _, uid in ipairs(candidateUids) do
-			local createdOne = InvokeCreateListing(uid, sellPrice, 1)
+			local createdOne, reasonOne = InvokeCreateListing(uid, sellPrice, 1)
 			if createdOne then
-				return uid, 1, createdOne, #candidateUids
+				return uid, 1, createdOne, #candidateUids, ""
 			end
+			lastReason = tostring(reasonOne or lastReason)
 		end
 	end
 
-	return nil, 0, nil, #candidateUids
+	return nil, 0, nil, #candidateUids, lastReason
 end
 
 local function ManualRefreshRapAndRelist()
@@ -2583,7 +2661,7 @@ local function ManualRefreshRapAndRelist()
 						relistedCount += 1
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
 						PushLog("MANUAL-RAP", string.format("%s x%d -> %s (RAP %s)", st.name, usedAmt, Suffix(freshPrice), Suffix(freshRap)))
-						task.wait(0.2)
+						task.wait(0.35)
 					end
 				else
 					RegisterWaitingForPrice(st, cat)
@@ -2642,7 +2720,7 @@ ProcessSellingCycle = function()
 					ClearDuplicateStackEntries(sKey, st)
 					RemoveStackListing(prev, st)
 
-					local usedUid, usedAmt, created, triedCount = TryCreateStackListing(st, sellPrice)
+					local usedUid, usedAmt, created, triedCount, failReason = TryCreateStackListing(st, sellPrice)
 					if created then
 						failedSkipCooldowns[sKey] = nil
 						JustTradedItemKeys[normNameKey] = nil
@@ -2656,11 +2734,11 @@ ProcessSellingCycle = function()
 						}
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
 						PushLog("RELIST", string.format("%s: снят -> выставлен x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
-						task.wait(0.2)
+						task.wait(0.35)
 					else
 						activeStacks[sKey] = nil
 						failedSkipCooldowns[sKey] = os.clock() + 30
-						PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (amt=%d, uids=%d)", st.name, targetAmt, triedCount or 0))
+						PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (amt=%d, uids=%d, %s)", st.name, targetAmt, triedCount or 0, tostring(failReason or "")))
 					end
 				elseif not prev then
 					local cdUntil = failedSkipCooldowns[sKey] or 0
@@ -2670,7 +2748,7 @@ ProcessSellingCycle = function()
 						if st.allowRelist then
 							RemoveStackListing(nil, st)
 						end
-						local usedUid, usedAmt, created, triedCount = TryCreateStackListing(st, sellPrice)
+						local usedUid, usedAmt, created, triedCount, failReason = TryCreateStackListing(st, sellPrice)
 						if created then
 							failedSkipCooldowns[sKey] = nil
 							JustTradedItemKeys[normNameKey] = nil
@@ -2684,10 +2762,10 @@ ProcessSellingCycle = function()
 							}
 							SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
 							PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
-							task.wait(0.2)
+							task.wait(0.35)
 						else
 							failedSkipCooldowns[sKey] = os.clock() + 30
-							PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, amt=%d, uids=%d, price=%s)", st.name, tostring(st.firstUid), targetAmt, triedCount or 0, Suffix(sellPrice)))
+							PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, amt=%d, price=%s, %s)", st.name, tostring(st.firstUid), targetAmt, Suffix(sellPrice), tostring(failReason or "")))
 						end
 					end
 				end
@@ -2700,7 +2778,7 @@ ProcessSellingCycle = function()
 					RemoveStackListing(prev, st)
 					activeStacks[sKey] = nil
 					PushLog("UNLIST", "Снят с продажи (исключён): " .. tostring(st.name))
-					task.wait(0.2)
+					task.wait(0.35)
 				end
 			end
 		end
