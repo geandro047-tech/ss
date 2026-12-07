@@ -4,9 +4,9 @@
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH" -- Вставь ссылку вида "https://discord.com/api/webhooks/..."
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.3 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
+-- PS99 BOOTH SELLER v4.2 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.3 Seller Full"
+local SCRIPT_VERSION = "v4.2 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.6
@@ -704,11 +704,9 @@ local function SendSaleDiscordWebhook(itemName, qty, gainedAmount)
 end
 
 local function SendTradeReceivedDiscordWebhook()
-	-- Отключено по запросу: минимум шума в вебхуке
 end
 
 local function SendUnknownPriceDiscordWebhook()
-	-- Отключено по запросу: минимум шума в вебхуке
 end
 
 local function SendErrorDiscordWebhook(sourceTag, errText)
@@ -1122,7 +1120,7 @@ local function EnsureInValidPlazaServer()
 end
 
 -- ============================================================================
--- РЕМОУТЫ И МОДУЛИ PS99 (КЭШИРОВАНИЕ РЕМОУТОВ БЕЗ ЛИШНИХ СКАНОВ)
+-- РЕМОУТЫ И МОДУЛИ PS99 (ТОЧНЫЕ ВЫЗОВЫ ИЗ ХУКА)
 -- ============================================================================
 local Library = ReplicatedStorage and (ReplicatedStorage:FindFirstChild("Library") or ReplicatedStorage:WaitForChild("Library", 20))
 local ClientLib = Library and (Library:FindFirstChild("Client") or Library:WaitForChild("Client", 20))
@@ -1185,10 +1183,7 @@ local Remotes = {
 	DiscardBooth = FindRemoteExactOrPattern({ "Booths_DiscardBooth" }, { "discardbooth" }),
 	RestoreBooth = FindRemoteExactOrPattern({ "Booths_Restore" }, { "booths_restore" }),
 	CreateListing = FindRemoteExactOrPattern({ "Booths_CreateListing" }, { "booths_createlisting", "createlisting" }),
-	RemoveListing = FindRemoteExactOrPattern(
-		{ "Booths_RemoveListing", "Booths_Remove", "Booths: RemoveListing", "Booths: Remove" },
-		{ "booths_removelisting", "removelisting", "booths_remove", "remove listing" }
-	),
+	RemoveListing = FindRemoteExactOrPattern({ "Booths_RemoveListing" }, { "booths_removelisting", "removelisting" }),
 	TradeRequest = FindRemoteExactOrPattern({ "Server: Trading: Request", "Trading: Request" }, { "trading: request", "trading_request", "trading/request" }),
 	TradeAccept = FindRemoteExactOrPattern({ "Server: Trading: Accept", "Trading: Accept", "Server: Trading: Incoming" }, { "trading: accept", "trading: incoming", "accept trade" }),
 	TradeSetDiamonds = FindRemoteExactOrPattern({ "Server: Trading: Set Diamonds", "Trading: Set Diamonds" }, { "trading: set diamonds", "set diamonds", "setdiamonds" }),
@@ -2344,67 +2339,63 @@ local function ClearWaitingForPrice(itemName)
 	end
 end
 
-local function TryRemoveSingleUid(uid, listingId)
-	local removed = false
-
-	if listingId and Remotes.RemoveListing then
-		local okL = FireOrInvoke(Remotes.RemoveListing, tostring(listingId))
-		if okL then removed = true end
-	end
-
-	if uid ~= nil then
-		local sUid = tostring(uid)
-		if Remotes.RemoveListing then
-			local ok1 = FireOrInvoke(Remotes.RemoveListing, sUid)
-			local ok2 = FireOrInvoke(Remotes.RemoveListing, sUid, 1)
-			if ok1 or ok2 then removed = true end
-		end
-		if BoothCmds then
-			for _, fnName in ipairs({ "RemoveListing", "Delist", "RemoveItem", "TakeDown" }) do
-				local fn = rawget(BoothCmds, fnName)
-				if type(fn) == "function" then
-					local okB1 = pcall(fn, BoothCmds, sUid)
-					local okB2 = pcall(fn, sUid)
-					if okB1 or okB2 then removed = true end
-				end
-			end
+-- Строго по логу хука: Booths_RemoveListing:InvokeServer(tostring(uid))
+local function RemoveSingleListingUid(uid)
+	if uid == nil then return false end
+	local sUid = tostring(uid)
+	if sUid == "" then return false end
+	if Remotes.RemoveListing then
+		local ok, res = pcall(function()
+			return Remotes.RemoveListing:InvokeServer(sUid)
+		end)
+		if ok and res ~= false then
+			return true
 		end
 	end
-
-	return removed
+	return false
 end
 
 local function RemoveStackListing(prev, st)
 	local tried = {}
-	local function rmUid(u, lid)
-		if u == nil and lid == nil then return end
-		local key = tostring(lid or "") .. "::" .. tostring(u or "")
-		if tried[key] then return end
-		tried[key] = true
-		TryRemoveSingleUid(u, lid)
-		task.wait(0.08)
+	local function rm(u)
+		if u == nil then return end
+		local su = tostring(u)
+		if su == "" or tried[su] then return end
+		tried[su] = true
+		RemoveSingleListingUid(su)
+		task.wait(0.1)
 	end
 
 	if type(prev) == "table" then
-		rmUid(prev.uid, prev.listingId)
+		rm(prev.uid)
 		for _, u in ipairs(prev.uids or {}) do
-			rmUid(u, nil)
+			rm(u)
 		end
 	end
 	if type(st) == "table" then
-		rmUid(st.firstUid, nil)
+		rm(st.firstUid)
 		for _, u in ipairs(st.uids or {}) do
-			rmUid(u, nil)
+			rm(u)
 		end
 	end
 	task.wait(0.25)
 end
 
+-- Строго по логу хука: Booths_CreateListing:InvokeServer(tostring(uid), price, amount)
 local function InvokeCreateListing(uid, price, amount)
 	if not uid or not price or price <= 0 then return nil end
+	local sUid = tostring(uid)
+	local nPrice = math.floor(tonumber(price) or 0)
+	local nAmt = math.max(1, math.floor(tonumber(amount) or 1))
+	if nPrice <= 0 then return nil end
+
 	if Remotes.CreateListing then
-		local ok, res = FireOrInvoke(Remotes.CreateListing, tostring(uid), math.floor(price), math.max(1, math.floor(amount or 1)))
-		if ok and res ~= false then return res end
+		local ok, res = pcall(function()
+			return Remotes.CreateListing:InvokeServer(sUid, nPrice, nAmt)
+		end)
+		if ok and res ~= false then
+			return res or true
+		end
 	end
 	return nil
 end
@@ -2510,6 +2501,11 @@ end
 local function TryCreateStackListing(st, sellPrice)
 	local candidateUids = {}
 	local seen = {}
+	if st.firstUid ~= nil then
+		local su = tostring(st.firstUid)
+		seen[su] = true
+		candidateUids[#candidateUids + 1] = st.firstUid
+	end
 	for _, u in ipairs(st.uids or {}) do
 		local su = tostring(u)
 		if not seen[su] then
@@ -2517,15 +2513,11 @@ local function TryCreateStackListing(st, sellPrice)
 			candidateUids[#candidateUids + 1] = u
 		end
 	end
-	if st.firstUid and not seen[tostring(st.firstUid)] then
-		candidateUids[#candidateUids + 1] = st.firstUid
-	end
 
 	for _, uid in ipairs(candidateUids) do
 		local created = InvokeCreateListing(uid, sellPrice, st.totalAmount)
 		if created then
-			local lid = (type(created) == "table" and (created.id or created.Id or created.listingId)) or nil
-			return uid, st.totalAmount, created, #candidateUids, lid
+			return uid, st.totalAmount, created, #candidateUids
 		end
 	end
 
@@ -2533,13 +2525,12 @@ local function TryCreateStackListing(st, sellPrice)
 		for _, uid in ipairs(candidateUids) do
 			local createdOne = InvokeCreateListing(uid, sellPrice, 1)
 			if createdOne then
-				local lid = (type(createdOne) == "table" and (createdOne.id or createdOne.Id or createdOne.listingId)) or nil
-				return uid, 1, createdOne, #candidateUids, lid
+				return uid, 1, createdOne, #candidateUids
 			end
 		end
 	end
 
-	return nil, 0, nil, #candidateUids, nil
+	return nil, 0, nil, #candidateUids
 end
 
 local function ManualRefreshRapAndRelist()
@@ -2559,11 +2550,10 @@ local function ManualRefreshRapAndRelist()
 					ClearWaitingForPrice(st.name)
 					ClearDuplicateStackEntries(sKey, st)
 					RemoveStackListing(prev, st)
-					local usedUid, usedAmt, created, _, lid = TryCreateStackListing(st, freshPrice)
+					local usedUid, usedAmt, created = TryCreateStackListing(st, freshPrice)
 					if created then
 						activeStacks[sKey] = {
 							uid = usedUid,
-							listingId = lid,
 							uids = st.uids,
 							amount = usedAmt,
 							price = freshPrice,
@@ -2623,22 +2613,18 @@ local function ProcessSellingCycle()
 				ClearWaitingForPrice(st.name)
 				local prev = activeStacks[sKey]
 				local targetAmt = st.totalAmount
-				local uidsChanged = false
-				if prev and type(prev.uids) == "table" and #prev.uids ~= #(st.uids or {}) then
-					uidsChanged = true
-				end
+				local uidChanged = prev and (tostring(prev.uid) ~= tostring(st.firstUid))
 
-				if prev and st.allowRelist and (prev.amount ~= targetAmt or tostring(prev.uid) ~= tostring(st.firstUid) or uidsChanged) then
+				if prev and st.allowRelist and (prev.amount ~= targetAmt or uidChanged) then
 					handledAny = true
 					ClearDuplicateStackEntries(sKey, st)
 					RemoveStackListing(prev, st)
 
-					local usedUid, usedAmt, created, triedCount, lid = TryCreateStackListing(st, sellPrice)
+					local usedUid, usedAmt, created, triedCount = TryCreateStackListing(st, sellPrice)
 					if created then
 						failedSkipCooldowns[sKey] = nil
 						activeStacks[sKey] = {
 							uid = usedUid,
-							listingId = lid,
 							uids = st.uids,
 							amount = usedAmt,
 							price = sellPrice,
@@ -2661,12 +2647,11 @@ local function ProcessSellingCycle()
 						if st.allowRelist then
 							RemoveStackListing(nil, st)
 						end
-						local usedUid, usedAmt, created, triedCount, lid = TryCreateStackListing(st, sellPrice)
+						local usedUid, usedAmt, created, triedCount = TryCreateStackListing(st, sellPrice)
 						if created then
 							failedSkipCooldowns[sKey] = nil
 							activeStacks[sKey] = {
 								uid = usedUid,
-								listingId = lid,
 								uids = st.uids,
 								amount = usedAmt,
 								price = sellPrice,
