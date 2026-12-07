@@ -4,9 +4,9 @@
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH" -- Вставь ссылку вида "https://discord.com/api/webhooks/..."
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.3 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
+-- PS99 BOOTH SELLER v4.4 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.3 Seller Full"
+local SCRIPT_VERSION = "v4.4 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.6
