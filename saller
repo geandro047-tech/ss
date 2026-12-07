@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v3.2 Seller Fixed"
+local SCRIPT_VERSION = "v3.3 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -1985,6 +1985,102 @@ end
 -- ВЫСТАВЛЕНИЕ ЛОТОВ И РУЧНОЕ ОБНОВЛЕНИЕ RAP
 -- ============================================================================
 local activeStacks = {}
+local PendingPriceFile = "ps99_pending_prices_v1.json"
+local NotifiedMissingPriceKeys = {}
+
+SellerState.pendingPrices = SellerState.pendingPrices or {}
+SellerState.webhookUrl = SellerState.webhookUrl or ""
+
+local function DoHttpPostJson(url, payloadTable)
+	if type(url) ~= "string" or not url:match("^https?://") then return false end
+	local encoded = HttpService:JSONEncode(payloadTable)
+	local reqFn = (type(request) == "function" and request)
+		or (type(http_request) == "function" and http_request)
+		or (syn and type(syn.request) == "function" and syn.request)
+		or (http and type(http.request) == "function" and http.request)
+	if reqFn then
+		local ok, res = pcall(reqFn, {
+			Url = url,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = encoded,
+		})
+		if ok and res and (res.StatusCode == 200 or res.StatusCode == 204 or res.Success == true) then
+			return true
+		end
+	end
+	local okHttp = pcall(function()
+		HttpService:PostAsync(url, encoded, Enum.HttpContentType.ApplicationJson, false)
+	end)
+	return okHttp
+end
+
+local function SyncPendingPricesStore()
+	local list = {}
+	for key, entry in pairs(SellerState.pendingPrices) do
+		if type(entry) == "table" then
+			list[#list + 1] = {
+				key = key,
+				name = entry.name,
+				category = entry.category,
+				amount = entry.amount or 1,
+				fromTrade = entry.fromTrade == true,
+				status = "WAITING_PRICE",
+				updatedAt = entry.updatedAt or os.time(),
+			}
+		end
+	end
+	table.sort(list, function(a, b) return tostring(a.name) < tostring(b.name) end)
+	WriteJsonFile(PendingPriceFile, {
+		updatedAt = os.time(),
+		waitingCount = #list,
+		items = list,
+	})
+end
+
+local function RegisterWaitingForPrice(st, cat)
+	local key = NormalizeName(st.name)
+	if key == "" then return end
+	local itemCfg = SellerState.items[key]
+	local existing = SellerState.pendingPrices[key]
+	local isNew = (existing == nil)
+
+	SellerState.pendingPrices[key] = {
+		name = st.name,
+		category = cat or st.category or "Misc",
+		amount = st.totalAmount or 1,
+		fromTrade = (itemCfg and itemCfg.fromTrade == true) or (existing and existing.fromTrade == true) or false,
+		updatedAt = os.time(),
+	}
+	SaveSellerNow(false)
+	SyncPendingPricesStore()
+
+	if isNew or not NotifiedMissingPriceKeys[key] then
+		NotifiedMissingPriceKeys[key] = os.clock()
+		PushLog("NEED-PRICE", string.format("Нет RAP/цены для '%s' [%s] (x%d) — ждёт подтверждения цены", st.name, tostring(cat or st.category), st.totalAmount or 1))
+		if SellerState.webhookUrl and SellerState.webhookUrl ~= "" then
+			task.spawn(function()
+				DoHttpPostJson(SellerState.webhookUrl, {
+					content = string.format(
+						"⚠️ **Нужна цена для предмета:** `%s` (`%s`, кол-во: `%d`)\nПредмета нет в RAP/маркете — выставь цену вручную в скрипте (вкладка «Каталог и список» или `ps99_seller_shared_v1.json`).",
+						tostring(st.name),
+						tostring(cat or st.category),
+						tonumber(st.totalAmount) or 1
+					),
+				})
+			end)
+		end
+	end
+end
+
+local function ClearWaitingForPrice(itemName)
+	local key = NormalizeName(itemName)
+	if key ~= "" and SellerState.pendingPrices[key] then
+		SellerState.pendingPrices[key] = nil
+		NotifiedMissingPriceKeys[key] = nil
+		SyncPendingPricesStore()
+	end
+end
 
 local function InvokeRemoveListing(uid)
 	if not uid then return false end
@@ -2054,6 +2150,44 @@ local function CollectInventoryStacks()
 	return stacks
 end
 
+local function RemoveAllUidsForStack(prev, st)
+	local removedAny = false
+	local tried = {}
+	local function tryRm(u)
+		if u == nil then return end
+		local su = tostring(u)
+		if tried[su] then return end
+		tried[su] = true
+		if InvokeRemoveListing(u) then
+			removedAny = true
+		end
+	end
+
+	if type(prev) == "table" then
+		tryRm(prev.uid)
+		for _, u in ipairs(prev.uids or {}) do
+			tryRm(u)
+		end
+	end
+	if type(st) == "table" then
+		tryRm(st.firstUid)
+		for _, u in ipairs(st.uids or {}) do
+			tryRm(u)
+		end
+	end
+	return removedAny
+end
+
+local function ClearDuplicateStackEntries(targetKey, st)
+	local targetNorm = NormalizeName(st.name)
+	for k, entry in pairs(activeStacks) do
+		if k ~= targetKey and NormalizeName(entry.name) == targetNorm then
+			RemoveAllUidsForStack(entry, st)
+			activeStacks[k] = nil
+		end
+	end
+end
+
 local function TryCreateStackListing(st, sellPrice)
 	local candidateUids = {}
 	local seen = {}
@@ -2075,13 +2209,6 @@ local function TryCreateStackListing(st, sellPrice)
 		end
 	end
 
-	for _, uid in ipairs(candidateUids) do
-		local createdSingle = InvokeCreateListing(uid, sellPrice, 1)
-		if createdSingle then
-			return uid, 1, createdSingle
-		end
-	end
-
 	return nil, 0, nil
 end
 
@@ -2099,12 +2226,15 @@ local function ManualRefreshRapAndRelist()
 			if st then
 				local freshPrice, freshRap, cat = LockPriceForItem(st.name, st.category, st.sampleData, true)
 				if freshPrice and freshPrice > 0 then
-					InvokeRemoveListing(prev.uid)
+					ClearWaitingForPrice(st.name)
+					ClearDuplicateStackEntries(sKey, st)
+					RemoveAllUidsForStack(prev, st)
 					task.wait(0.35)
 					local usedUid, usedAmt, created = TryCreateStackListing(st, freshPrice)
 					if created then
 						activeStacks[sKey] = {
 							uid = usedUid,
+							uids = st.uids,
 							amount = usedAmt,
 							price = freshPrice,
 							name = st.name,
@@ -2115,6 +2245,8 @@ local function ManualRefreshRapAndRelist()
 						PushLog("MANUAL-RAP", string.format("%s x%d -> %s (RAP %s)", st.name, usedAmt, Suffix(freshPrice), Suffix(freshRap)))
 						task.wait(0.3)
 					end
+				else
+					RegisterWaitingForPrice(st, cat)
 				end
 			end
 		end
@@ -2151,24 +2283,36 @@ local function ProcessSellingCycle()
 
 		for sKey, st in pairs(stacks) do
 			if not Alive or SellerState.paused or TradeBusy or IsTradeGuiVisible() then break end
-			local sellPrice, rap, cat = ComputeListingPrice(st.name, st.category, st.sampleData)
-			if sellPrice and sellPrice > 0 then
+			local rule, cat = ResolveSellRule(st.name, st.category, st.sampleData)
+			local sellPrice, rap = ComputeListingPrice(st.name, st.category, st.sampleData)
+
+			if rule and sellPrice and sellPrice > 0 then
+				ClearWaitingForPrice(st.name)
 				local prev = activeStacks[sKey]
 				local targetAmt = st.totalAmount
+				local uidsChanged = false
+				if prev and type(prev.uids) == "table" and #prev.uids ~= #(st.uids or {}) then
+					uidsChanged = true
+				end
 
-				if prev and st.allowRelist and (prev.amount ~= targetAmt or tostring(prev.uid) ~= tostring(st.firstUid)) then
+				if prev and st.allowRelist and (prev.amount ~= targetAmt or tostring(prev.uid) ~= tostring(st.firstUid) or uidsChanged) then
 					handledAny = true
-					InvokeRemoveListing(prev.uid)
-					for _, u in ipairs(st.uids or {}) do
-						InvokeRemoveListing(u)
-					end
+					ClearDuplicateStackEntries(sKey, st)
+					RemoveAllUidsForStack(prev, st)
 					task.wait(0.45)
 
 					local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
 					if created then
-						activeStacks[sKey] = { uid = usedUid, amount = usedAmt, price = sellPrice, name = st.name, cat = cat }
+						activeStacks[sKey] = {
+							uid = usedUid,
+							uids = st.uids,
+							amount = usedAmt,
+							price = sellPrice,
+							name = st.name,
+							cat = cat,
+						}
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
-						PushLog("RELIST", string.format("%s: %d -> %d шт по %s (RAP %s)", st.name, prev.amount, usedAmt, Suffix(sellPrice), Suffix(rap)))
+						PushLog("RELIST", string.format("%s: %d -> %d шт одним лотом по %s (RAP %s)", st.name, prev.amount, usedAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
 					else
 						activeStacks[sKey] = nil
@@ -2176,9 +2320,17 @@ local function ProcessSellingCycle()
 					end
 				elseif not prev then
 					handledAny = true
+					ClearDuplicateStackEntries(sKey, st)
 					local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
 					if created then
-						activeStacks[sKey] = { uid = usedUid, amount = usedAmt, price = sellPrice, name = st.name, cat = cat }
+						activeStacks[sKey] = {
+							uid = usedUid,
+							uids = st.uids,
+							amount = usedAmt,
+							price = sellPrice,
+							name = st.name,
+							cat = cat,
+						}
 						SellerState.stats.listed = (SellerState.stats.listed or 0) + 1
 						PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
@@ -2186,11 +2338,13 @@ local function ProcessSellingCycle()
 						PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, price=%s)", st.name, tostring(st.firstUid), Suffix(sellPrice)))
 					end
 				end
+			elseif rule and (not sellPrice or sellPrice <= 0) then
+				RegisterWaitingForPrice(st, cat)
 			else
 				local prev = activeStacks[sKey]
 				if prev then
 					handledAny = true
-					InvokeRemoveListing(prev.uid)
+					RemoveAllUidsForStack(prev, st)
 					activeStacks[sKey] = nil
 					PushLog("UNLIST", "Снят с продажи (исключён): " .. tostring(st.name))
 					task.wait(0.25)
