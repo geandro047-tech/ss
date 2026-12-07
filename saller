@@ -1,7 +1,12 @@
 -- ============================================================================
--- PS99 BOOTH SELLER v4.0 FULL (REHOP TIMERS + GEM PAYOUTS + DISCORD WEBHOOK)
+-- НАСТРОЙКИ В САМОМ ВЕРХУ (ВСТАВЬ СЮДА СВОЙ DISCORD WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.0 Seller Full"
+local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH" -- Вставь ссылку вида "https://discord.com/api/webhooks/..."
+
+-- ============================================================================
+-- PS99 BOOTH SELLER v4.1 FULL (SAFE EXECUTOR + REHOP + PAYOUTS + WEBHOOK)
+-- ============================================================================
+local SCRIPT_VERSION = "v4.1 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -19,6 +24,13 @@ local PERIODIC_HOP_SECONDS = 1800
 local DEFAULT_GEM_PAYOUT_THRESHOLD = 200000000
 
 local PREFERRED_BOOTH_IDS = { "10", "11", "12", "13", "14", "15", "16", "17", "18" }
+
+local function SafeService(name)
+	local ok, svc = pcall(function()
+		return game:GetService(name)
+	end)
+	return ok and svc or nil
+end
 
 local function ClearTable(tbl)
 	if type(tbl) ~= "table" then return end
@@ -38,19 +50,17 @@ local function SafeGetEnv()
 	return _G
 end
 
-local Players = game:GetService("Players")
-local HttpService = game:GetService("HttpService")
-local UserInputService = game:GetService("UserInputService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local ReplicatedFirst = game:GetService("ReplicatedFirst")
-local TeleportService = game:GetService("TeleportService")
-local GuiService = game:GetService("GuiService")
+local Players = SafeService("Players")
+local HttpService = SafeService("HttpService")
+local UserInputService = SafeService("UserInputService")
+local ReplicatedStorage = SafeService("ReplicatedStorage")
+local ReplicatedFirst = SafeService("ReplicatedFirst")
+local TeleportService = SafeService("TeleportService")
+local GuiService = SafeService("GuiService")
+local CoreGui = SafeService("CoreGui")
 
-local CoreGui = nil
-pcall(function() CoreGui = game:GetService("CoreGui") end)
-
-local LocalPlayer = Players.LocalPlayer
-if not LocalPlayer then
+local LocalPlayer = Players and Players.LocalPlayer or nil
+if not LocalPlayer and Players then
 	pcall(function()
 		if Players.GetPropertyChangedSignal then
 			Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
@@ -99,7 +109,7 @@ local function CaptureSellerSource()
 						end
 					end
 				end
-				if #src > 250 and src:find("SELLER_BOT_STOP") then
+				if #src > 250 and src:find("SELLER_BOT_STOP", 1, true) then
 					env.SELLER_BOT_SOURCE = src
 					return src
 				end
@@ -151,7 +161,6 @@ local RebuildSellList = function() end
 local RefreshTrustedListUI = function() end
 local MarketUI = { Built = false, RefreshSearch = nil }
 
-local SessionStartedAt = os.clock()
 local LastPeriodicHopAt = os.clock()
 local PendingPostTradeHopAt = nil
 
@@ -343,6 +352,7 @@ local BridgePath = "ps99_trade_bridge_v1.json"
 local PendingPriceFile = "ps99_pending_prices_v1.json"
 
 local function ReadJsonFile(path)
+	if not HttpService then return nil end
 	if type(isfile) == "function" and type(readfile) == "function" then
 		local okEx, ex = pcall(isfile, path)
 		if okEx and ex then
@@ -357,6 +367,7 @@ local function ReadJsonFile(path)
 end
 
 local function WriteJsonFile(path, tbl)
+	if not HttpService then return end
 	if type(writefile) == "function" then
 		pcall(function() writefile(path, HttpService:JSONEncode(tbl)) end)
 	end
@@ -430,7 +441,7 @@ local function DefaultSellerState()
 		sniperCount = 1,
 		gemPayoutThreshold = DEFAULT_GEM_PAYOUT_THRESHOLD,
 		accumulatedGemsProfit = 0,
-		webhookUrl = "",
+		webhookUrl = tostring(DISCORD_WEBHOOK_URL or ""),
 		notifyErrors = true,
 		trustedUserIds = {},
 		categories = catDefaults,
@@ -467,7 +478,14 @@ local function LoadSellerState()
 	if tonumber(raw.accumulatedGemsProfit) and tonumber(raw.accumulatedGemsProfit) >= 0 then
 		d.accumulatedGemsProfit = math.floor(tonumber(raw.accumulatedGemsProfit))
 	end
-	if type(raw.webhookUrl) == "string" then d.webhookUrl = raw.webhookUrl end
+
+	local topHook = tostring(DISCORD_WEBHOOK_URL or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if topHook ~= "" then
+		d.webhookUrl = topHook
+	elseif type(raw.webhookUrl) == "string" then
+		d.webhookUrl = raw.webhookUrl
+	end
+
 	if type(raw.notifyErrors) == "boolean" then d.notifyErrors = raw.notifyErrors end
 
 	if type(raw.trustedUserIds) == "table" then
@@ -594,12 +612,12 @@ local MarketSync = {
 }
 
 local function GetCurrentDiamondsBalance()
-	local Library = ReplicatedStorage:FindFirstChild("Library")
-	local ClientLib = Library and Library:FindFirstChild("Client")
-	local SaveMod = ClientLib and ClientLib:FindFirstChild("Save")
-	if SaveMod and type(require) == "function" then
-		local okM, mod = pcall(require, SaveMod)
-		if okM and mod and type(mod.Get) == "function" then
+	local lib = ReplicatedStorage and ReplicatedStorage:FindFirstChild("Library")
+	local clientLib = lib and lib:FindFirstChild("Client")
+	local saveInst = clientLib and clientLib:FindFirstChild("Save")
+	if saveInst and type(require) == "function" then
+		local okM, mod = pcall(require, saveInst)
+		if okM and type(mod) == "table" and type(mod.Get) == "function" then
 			local ok, data = pcall(mod.Get)
 			if ok and type(data) == "table" and tonumber(data.Diamonds) then
 				return math.max(0, math.floor(tonumber(data.Diamonds)))
@@ -608,7 +626,7 @@ local function GetCurrentDiamondsBalance()
 	end
 	if LocalPlayer and LocalPlayer:FindFirstChild("leaderstats") then
 		for _, ch in ipairs(LocalPlayer.leaderstats:GetChildren()) do
-			local low = string.lower(ch.Name)
+			local low = string.lower(tostring(ch.Name or ""))
 			if low:find("diamond", 1, true) or low:find("gem", 1, true) then
 				local n = tonumber(ch.Value)
 				if n then return math.max(0, math.floor(n)) end
@@ -634,9 +652,12 @@ local function GetActiveBoothCount()
 end
 
 local function PostDiscordJson(payload)
-	local url = tostring(SellerState.webhookUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if not HttpService then return false end
+	local url = tostring(SellerState.webhookUrl or DISCORD_WEBHOOK_URL or ""):gsub("^%s+", ""):gsub("%s+$", "")
 	if url == "" or not url:match("^https?://") then return false end
-	local encoded = HttpService:JSONEncode(payload)
+	local okEnc, encoded = pcall(function() return HttpService:JSONEncode(payload) end)
+	if not okEnc or type(encoded) ~= "string" then return false end
+
 	local reqFn = (type(request) == "function" and request)
 		or (type(http_request) == "function" and http_request)
 		or (syn and type(syn.request) == "function" and syn.request)
@@ -827,7 +848,7 @@ local function IsTrustedTradeSender(uid)
 end
 
 local function SyncSellerBridge()
-	local lp = LocalPlayer or Players.LocalPlayer
+	local lp = LocalPlayer or (Players and Players.LocalPlayer)
 	local bridge = ReadJsonFile(BridgePath) or env.PS99_TRADE_BRIDGE or {}
 	bridge.sellerUserId = lp and lp.UserId or bridge.sellerUserId
 	bridge.sellerName = lp and lp.Name or bridge.sellerName
@@ -943,13 +964,14 @@ local function HttpGetRaw(url)
 end
 
 local function EstimateCurrentPlayerCount()
+	if not Players then return 0 end
 	local ok, players = pcall(function() return Players:GetPlayers() end)
 	return ok and type(players) == "table" and #players or 0
 end
 
 local function GetServerMaxPlayers()
-	local maxPl = tonumber(Players.MaxPlayers) or PLAZA_MAX_PLAYERS
-	if maxPl <= 0 then maxPl = PLAZA_MAX_PLAYERS end
+	local maxPl = Players and tonumber(Players.MaxPlayers) or PLAZA_MAX_PLAYERS
+	if not maxPl or maxPl <= 0 then maxPl = PLAZA_MAX_PLAYERS end
 	return maxPl
 end
 
@@ -960,6 +982,7 @@ local function EstimateCurrentFreeSlots()
 end
 
 local function HasTrustedOrFriendOnServer()
+	if not Players then return false, nil end
 	for _, pl in ipairs(Players:GetPlayers()) do
 		if pl ~= LocalPlayer and pl.UserId and IsTrustedTradeSender(pl.UserId) then
 			return true, pl
@@ -969,6 +992,7 @@ local function HasTrustedOrFriendOnServer()
 end
 
 local function PickSemiFullServer(minFree, minOnline)
+	if not HttpService then return nil end
 	local reqFree = tonumber(minFree) or MIN_FREE_SLOTS_TARGET
 	local reqOnline = tonumber(minOnline) or MIN_ONLINE_PLAYERS
 	local pool = {}
@@ -1015,7 +1039,7 @@ local function PickSemiFullServer(minFree, minOnline)
 end
 
 local function TeleportToSuitablePlaza(reason)
-	if Hopping or not Alive then return false end
+	if Hopping or not Alive or not TeleportService then return false end
 	Hopping = true
 	PendingPostTradeHopAt = nil
 	LastPeriodicHopAt = os.clock()
@@ -1024,7 +1048,7 @@ local function TeleportToSuitablePlaza(reason)
 	QueueSellerOnTeleport()
 
 	local target = PickSemiFullServer(SellerState.minFreeSlots, SellerState.minOnlinePlayers)
-	local lp = LocalPlayer or Players.LocalPlayer
+	local lp = LocalPlayer or (Players and Players.LocalPlayer)
 	if target and lp then
 		SellerState.stats.relocated = (SellerState.stats.relocated or 0) + 1
 		PushLog("HOP", string.format("%s -> сервер (%d/%d игроков, %d свободных)", tostring(reason or "Переход в Plaza"), target.playing, target.maxPlayers, target.free))
@@ -1151,12 +1175,20 @@ local RAPCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("RAPCmds"))
 local SaveMod = SafeRequire(ClientLib and ClientLib:FindFirstChild("Save"))
 local TradingCmds = SafeRequire(ClientLib and ClientLib:FindFirstChild("TradingCmds"))
 
+local function SafeGetName(inst)
+	if typeof(inst) ~= "Instance" then return "" end
+	local ok, nm = pcall(function() return inst.Name end)
+	return ok and tostring(nm or "") or ""
+end
+
 local function FindRemoteExactOrPattern(exactNames, patterns)
 	if not Network then return nil end
-	local all = Network:GetDescendants()
+	local okAll, all = pcall(function() return Network:GetDescendants() end)
+	if not okAll or type(all) ~= "table" then return nil end
+
 	for _, exName in ipairs(exactNames or {}) do
 		for _, inst in ipairs(all) do
-			if (inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent")) and inst.Name == exName then
+			if typeof(inst) == "Instance" and (inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent")) and SafeGetName(inst) == exName then
 				return inst
 			end
 		end
@@ -1164,7 +1196,7 @@ local function FindRemoteExactOrPattern(exactNames, patterns)
 	for _, pat in ipairs(patterns or {}) do
 		local lowPat = tostring(pat):lower()
 		for _, inst in ipairs(all) do
-			if (inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent")) and inst.Name:lower():find(lowPat, 1, true) then
+			if typeof(inst) == "Instance" and (inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent")) and SafeGetName(inst):lower():find(lowPat, 1, true) then
 				return inst
 			end
 		end
@@ -1188,7 +1220,7 @@ local Remotes = {
 }
 
 local function FireOrInvoke(remote, ...)
-	if not remote then return false, nil end
+	if typeof(remote) ~= "Instance" then return false, nil end
 	local args = { ... }
 	if remote:IsA("RemoteFunction") then
 		return pcall(function() return remote:InvokeServer(table.unpack(args)) end)
@@ -1205,16 +1237,19 @@ local function GetBoothsContainer()
 		local folder = things:FindFirstChild("Booths")
 		if folder then return folder end
 	end
-	for _, inst in ipairs(workspace:GetDescendants()) do
-		if (inst:IsA("Folder") or inst:IsA("Model")) and inst.Name == "Booths" then
-			return inst
+	local okDesc, desc = pcall(function() return workspace:GetDescendants() end)
+	if okDesc and type(desc) == "table" then
+		for _, inst in ipairs(desc) do
+			if typeof(inst) == "Instance" and (inst:IsA("Folder") or inst:IsA("Model")) and SafeGetName(inst) == "Booths" then
+				return inst
+			end
 		end
 	end
 	return nil
 end
 
 local function IsBoothOwnedBy(boothModel, userId)
-	if not boothModel or not userId then return false end
+	if typeof(boothModel) ~= "Instance" or not userId then return false end
 	for _, attrName in ipairs({ "Owner", "OwnerId", "UserId", "PlayerId" }) do
 		local ok, val = pcall(function() return boothModel:GetAttribute(attrName) end)
 		if ok and val ~= nil and (tonumber(val) == userId or tostring(val) == tostring(userId)) then
@@ -1231,7 +1266,7 @@ local function IsBoothOwnedBy(boothModel, userId)
 end
 
 local function IsBoothFree(boothModel)
-	if not boothModel then return false end
+	if typeof(boothModel) ~= "Instance" then return false end
 	for _, attrName in ipairs({ "Owner", "OwnerId", "UserId", "PlayerId" }) do
 		local ok, val = pcall(function() return boothModel:GetAttribute(attrName) end)
 		if ok and val ~= nil and tostring(val) ~= "" and tonumber(val) ~= 0 then
@@ -1248,7 +1283,7 @@ local function IsBoothFree(boothModel)
 end
 
 local function HasOwnBooth()
-	local lp = LocalPlayer or Players.LocalPlayer
+	local lp = LocalPlayer or (Players and Players.LocalPlayer)
 	if not lp then return false end
 
 	if BoothCmds then
@@ -1303,7 +1338,7 @@ local function GetBoothPositionScore(boothModel, idx)
 end
 
 local function ExtractBoothNumber(boothModel, idx)
-	if boothModel then
+	if typeof(boothModel) == "Instance" then
 		for _, attrName in ipairs({ "BoothId", "ID", "Id", "Slot", "BoothNumber", "Number", "Index" }) do
 			local ok, val = pcall(function() return boothModel:GetAttribute(attrName) end)
 			if ok and val ~= nil then
@@ -1318,7 +1353,7 @@ local function ExtractBoothNumber(boothModel, idx)
 				if num then return num, tostring(num) end
 			end
 		end
-		local numName = tostring(boothModel.Name or ""):match("%d+")
+		local numName = SafeGetName(boothModel):match("%d+")
 		if numName and numName ~= "" then
 			local n = tonumber(numName)
 			if n then return n, tostring(n) end
@@ -1453,14 +1488,6 @@ end
 -- ============================================================================
 -- МАРКЕТ, RAP И ФИКСАЦИЯ ЦЕНЫ
 -- ============================================================================
-MarketSync.PriceUrl = "https://ps99rap.com/api/items"
-MarketSync.CachePath = "ps99_market_cache_shared_v46.json"
-MarketSync.Items = {}
-MarketSync.ByName = {}
-MarketSync.LoadedOnce = false
-MarketSync.LastPriceUpdate = 0
-MarketSync.Busy = false
-
 function MarketSync:LoadCache(forceDisk)
 	if self.LoadedOnce and not forceDisk and #self.Items > 0 then
 		return
@@ -1507,7 +1534,7 @@ function MarketSync:SeedDefaultCatalog()
 end
 
 function MarketSync:Refresh(force)
-	if self.Busy then return false end
+	if self.Busy or not HttpService then return false end
 	self.Busy = true
 	self:LoadCache(force == true)
 	self:SeedDefaultCatalog()
@@ -1709,8 +1736,10 @@ local function ExtractSenderUserId(val)
 	elseif type(val) == "string" then
 		local num = tonumber(val:match("%d+"))
 		if num and num > 100000 then return num end
-		local pl = Players:FindFirstChild(val)
-		if pl then return pl.UserId end
+		if Players then
+			local pl = Players:FindFirstChild(val)
+			if pl then return pl.UserId end
+		end
 	elseif typeof(val) == "Instance" and val:IsA("Player") then
 		return val.UserId
 	elseif type(val) == "table" then
@@ -1753,21 +1782,21 @@ local function ExtractTradeSessionId(...)
 end
 
 local function ScanGuiContainerForTrade(root)
-	if not root then return false end
+	if typeof(root) ~= "Instance" then return false end
 	local ok, children = pcall(function() return root:GetChildren() end)
 	if not ok or type(children) ~= "table" then return false end
 	for _, gui in ipairs(children) do
 		local okG, isValid = pcall(function()
-			if gui == GuiRoot then return false end
+			if typeof(gui) ~= "Instance" or gui == GuiRoot then return false end
 			if not (gui:IsA("ScreenGui") or gui:IsA("GuiObject")) then return false end
-			local lowName = string.lower(tostring(gui.Name or ""))
+			local lowName = SafeGetName(gui):lower()
 			if lowName:find("trade", 1, true) then
 				if gui:IsA("ScreenGui") and gui.Enabled then return true end
 				if gui:IsA("GuiObject") and gui.Visible then return true end
 			end
 			for _, desc in ipairs(gui:GetDescendants()) do
-				if desc:IsA("GuiObject") and desc.Visible then
-					local dLow = string.lower(tostring(desc.Name or ""))
+				if typeof(desc) == "Instance" and desc:IsA("GuiObject") and desc.Visible then
+					local dLow = SafeGetName(desc):lower()
 					if dLow:find("trade", 1, true) and (
 						dLow:find("offer", 1, true)
 						or dLow:find("ready", 1, true)
@@ -1795,19 +1824,14 @@ local function IsTradeGuiVisible()
 			return true
 		end
 	end
-	local okCore, foundInCore = pcall(function()
-		if CoreGui then
-			return ScanGuiContainerForTrade(CoreGui)
-		end
-		return false
-	end)
-	if okCore and foundInCore then
+	if CoreGui and ScanGuiContainerForTrade(CoreGui) then
 		return true
 	end
 	return false
 end
 
 local function FindTrustedPlayerOnServer()
+	if not Players then return nil end
 	for _, pl in ipairs(Players:GetPlayers()) do
 		if pl ~= LocalPlayer and pl.UserId and IsTrustedTradeSender(pl.UserId) then
 			return pl
@@ -1882,13 +1906,16 @@ local function TryOfferPendingGemsInTrade(tradeId, partnerUid)
 		end
 	end
 	if Network then
-		for _, inst in ipairs(Network:GetDescendants()) do
-			if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") then
-				local low = string.lower(tostring(inst.Name or ""))
-				if low:find("trade", 1, true) and (low:find("diamond", 1, true) or low:find("gem", 1, true) or low:find("offer", 1, true)) then
-					if tradeId ~= nil then FireOrInvoke(inst, tradeId, amt) end
-					FireOrInvoke(inst, amt)
-					offered = true
+		local okDesc, desc = pcall(function() return Network:GetDescendants() end)
+		if okDesc and type(desc) == "table" then
+			for _, inst in ipairs(desc) do
+				if typeof(inst) == "Instance" and (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")) then
+					local low = SafeGetName(inst):lower()
+					if low:find("trade", 1, true) and (low:find("diamond", 1, true) or low:find("gem", 1, true) or low:find("offer", 1, true)) then
+						if tradeId ~= nil then FireOrInvoke(inst, tradeId, amt) end
+						FireOrInvoke(inst, amt)
+						offered = true
+					end
 				end
 			end
 		end
@@ -2018,7 +2045,6 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	task.wait(1.0)
 	local addedCount, names = MarkInventoryDelta(beforeSnapshot, partnerUid)
 
-	-- Списываем переданную снайперу долю гемов, если трейд был подтверждён
 	for i = #PendingPayoutsQueue, 1, -1 do
 		local p = PendingPayoutsQueue[i]
 		if tonumber(p.targetUid) == tonumber(partnerUid) and (p._offeredAmt or 0) > 0 and SelfConfirmedSent then
@@ -2032,7 +2058,6 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 
 	SellerState.stats.tradedIn = (SellerState.stats.tradedIn or 0) + 1
 
-	-- Рехоп через 3–4 минуты (180–240 сек) после успешного трейда для объединения лотов на стенде
 	local delaySec = math.random(POST_TRADE_HOP_MIN, POST_TRADE_HOP_MAX)
 	PendingPostTradeHopAt = os.clock() + delaySec
 	PushLog("HOP-TIMER", string.format("Рехоп после трейда запланирован через %d сек", delaySec))
@@ -2056,7 +2081,7 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 end
 
 local function SafeGetGuiText(inst)
-	if not inst then return "" end
+	if typeof(inst) ~= "Instance" then return "" end
 	if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
 		local ok, val = pcall(function() return inst.Text end)
 		if ok and type(val) == "string" then return val end
@@ -2071,15 +2096,15 @@ local function ClickAcceptTradeButtonInGui()
 	if not okPg or not pg then return false end
 
 	for _, desc in ipairs(pg:GetDescendants()) do
-		if desc == GuiRoot or (GuiRoot and desc:IsDescendantOf(GuiRoot)) then continue end
+		if typeof(desc) ~= "Instance" or desc == GuiRoot or (GuiRoot and desc:IsDescendantOf(GuiRoot)) then continue end
 		if desc:IsA("GuiButton") and desc.Visible then
 			local txt = string.lower(SafeGetGuiText(desc))
-			local nm = string.lower(tostring(desc.Name or ""))
+			local nm = SafeGetName(desc):lower()
 			if txt == "yes!" or txt == "yes" or txt == "accept" or nm == "yes" or nm:find("accept", 1, true) then
 				local anc = desc.Parent
 				local nearTrade = false
 				for _ = 1, 5 do
-					if not anc then break end
+					if typeof(anc) ~= "Instance" then break end
 					for _, sub in ipairs(anc:GetDescendants()) do
 						local st = string.lower(SafeGetGuiText(sub))
 						if st ~= "" and (st:find("trade", 1, true) or st:find("accept", 1, true)) then
@@ -2114,7 +2139,7 @@ end
 
 local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 	local pl = nil
-	if senderUid then
+	if senderUid and Players then
 		for _, p in ipairs(Players:GetPlayers()) do
 			if p.UserId == senderUid then
 				pl = p
@@ -2155,19 +2180,22 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 		end
 	end
 	if Network then
-		for _, inst in ipairs(Network:GetDescendants()) do
-			if (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")) then
-				local low = string.lower(tostring(inst.Name or ""))
-				if low:find("trading", 1, true) and (low:find("accept", 1, true) or low:find("incoming", 1, true) or low:find("respond", 1, true) or low:find("request", 1, true)) then
-					if sessionId ~= nil then
-						FireOrInvoke(inst, sessionId, true)
-						FireOrInvoke(inst, sessionId)
-					end
-					if pl then
-						FireOrInvoke(inst, pl, true)
-						FireOrInvoke(inst, pl)
-						FireOrInvoke(inst, pl.UserId, true)
-						FireOrInvoke(inst, pl.UserId)
+		local okDesc, desc = pcall(function() return Network:GetDescendants() end)
+		if okDesc and type(desc) == "table" then
+			for _, inst in ipairs(desc) do
+				if typeof(inst) == "Instance" and (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")) then
+					local low = SafeGetName(inst):lower()
+					if low:find("trading", 1, true) and (low:find("accept", 1, true) or low:find("incoming", 1, true) or low:find("respond", 1, true) or low:find("request", 1, true)) then
+						if sessionId ~= nil then
+							FireOrInvoke(inst, sessionId, true)
+							FireOrInvoke(inst, sessionId)
+						end
+						if pl then
+							FireOrInvoke(inst, pl, true)
+							FireOrInvoke(inst, pl)
+							FireOrInvoke(inst, pl.UserId, true)
+							FireOrInvoke(inst, pl.UserId)
+						end
 					end
 				end
 			end
@@ -2177,7 +2205,7 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 end
 
 local function SendFallbackTradeRequestToPlayer(pl)
-	if not pl or not pl.UserId then return false end
+	if typeof(pl) ~= "Instance" or not pl.UserId then return false end
 	if TradingCmds then
 		for _, fnName in ipairs({ "Request", "SendRequest", "Invite" }) do
 			local fn = rawget(TradingCmds, fnName)
@@ -2232,9 +2260,12 @@ end
 
 local function BindTradingListeners()
 	if not Network then return end
-	for _, inst in ipairs(Network:GetDescendants()) do
-		local low = string.lower(tostring(inst.Name or ""))
-		if inst:IsA("RemoteEvent") then
+	local okDesc, desc = pcall(function() return Network:GetDescendants() end)
+	if not okDesc or type(desc) ~= "table" then return end
+
+	for _, inst in ipairs(desc) do
+		if typeof(inst) == "Instance" and inst:IsA("RemoteEvent") then
+			local low = SafeGetName(inst):lower()
 			if low:find("trading", 1, true) and (low:find("request", 1, true) or low:find("created", 1, true) or low:find("incoming", 1, true) or low:find("invite", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
 					HandleIncomingTradeEvent(a1, a2, a3, a4)
@@ -2279,7 +2310,7 @@ local function BindTradingListeners()
 	end
 end
 
-BindTradingListeners()
+pcall(BindTradingListeners)
 
 local function ResetStuckTradeState(reason)
 	local hadActive = (ActiveTradeId ~= nil) or (TradeBusy == true)
@@ -2367,7 +2398,7 @@ local NotifiedMissingPriceKeys = {}
 local LastObservedGemBalance = GetCurrentDiamondsBalance()
 
 SellerState.pendingPrices = SellerState.pendingPrices or {}
-SellerState.webhookUrl = SellerState.webhookUrl or ""
+SellerState.webhookUrl = SellerState.webhookUrl or tostring(DISCORD_WEBHOOK_URL or "")
 
 local function SyncPendingPricesStore()
 	local list = {}
@@ -2842,15 +2873,17 @@ local function BuildUI()
 			dragging = true; dragStart = Vector2.new(inp.Position.X, inp.Position.Y); startPos = win.Position
 		end
 	end))
-	Track(UserInputService.InputChanged:Connect(function(inp)
-		if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
-			local d = Vector2.new(inp.Position.X, inp.Position.Y) - dragStart
-			win.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
-		end
-	end))
-	Track(UserInputService.InputEnded:Connect(function(inp)
-		if inp.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
-	end))
+	if UserInputService then
+		Track(UserInputService.InputChanged:Connect(function(inp)
+			if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
+				local d = Vector2.new(inp.Position.X, inp.Position.Y) - dragStart
+				win.Position = UDim2.fromOffset(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+			end
+		end))
+		Track(UserInputService.InputEnded:Connect(function(inp)
+			if inp.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+		end))
+	end
 
 	local tabBar = New("Frame", { Size = UDim2.new(1, -24, 0, 32), Position = UDim2.fromOffset(12, 54), BackgroundTransparency = 1 }, win)
 	New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6) }, tabBar)
@@ -3114,16 +3147,19 @@ local function BuildUI()
 		end
 	end
 
-	local searchDebounce = nil
+	local searchToken = 0
 	Track(mCatBtn.MouseButton1Click:Connect(function()
 		fCatIdx = (fCatIdx % #filterCats) + 1
 		mCatBtn.Text = "Кат: " .. filterCats[fCatIdx]
 		MarketUI:RefreshSearch()
 	end))
 	Track(mSearch:GetPropertyChangedSignal("Text"):Connect(function()
-		if searchDebounce then task.cancel(searchDebounce) end
-		searchDebounce = task.delay(0.15, function()
-			if MarketUI.Built then MarketUI:RefreshSearch() end
+		searchToken += 1
+		local myToken = searchToken
+		task.delay(0.15, function()
+			if myToken == searchToken and MarketUI.Built then
+				MarketUI:RefreshSearch()
+			end
 		end)
 	end))
 	MarketUI.Built = true
@@ -3162,7 +3198,6 @@ local function BuildUI()
 		end
 	end)
 
-	-- Строка 1 настроек: порог гемов + тумблер 1 / 2 снайпера
 	Lbl(pTrade, "Порог передачи гемов:", 12, { Position = UDim2.fromOffset(0, 54), Size = UDim2.fromOffset(155, 26) })
 	local payoutThreshBox = Box(pTrade, Suffix(SellerState.gemPayoutThreshold or DEFAULT_GEM_PAYOUT_THRESHOLD), {
 		Size = UDim2.fromOffset(92, 26), Position = UDim2.fromOffset(158, 54), PlaceholderText = "200m"
@@ -3204,10 +3239,9 @@ local function BuildUI()
 		SaveSellerNow(true)
 	end)
 
-	-- Строка 2 настроек: Discord Webhook URL
 	local webhookBox = Box(pTrade, SellerState.webhookUrl or "", {
 		Size = UDim2.new(1, -120, 0, 26), Position = UDim2.fromOffset(0, 86),
-		PlaceholderText = "Вставь Discord Webhook URL (https://discord.com/api/webhooks/...)"
+		PlaceholderText = "Discord Webhook URL (или задай DISCORD_WEBHOOK_URL в начале скрипта)"
 	})
 	Btn(pTrade, "Сохранить DS", {
 		Size = UDim2.fromOffset(112, 26), Position = UDim2.new(1, -112, 0, 86), BackgroundColor3 = Theme.blue
@@ -3217,7 +3251,6 @@ local function BuildUI()
 		uidStatusLbl.Text = (SellerState.webhookUrl ~= "") and "Discord Webhook сохранён" or "Discord Webhook очищен"
 	end)
 
-	-- Строка 3 настроек: автопродажа с трейда и % RAP
 	Btn(pTrade, "Автопродажа с трейда: " .. (SellerState.autoSellFromTrade and "ON" or "OFF"), {
 		Size = UDim2.fromOffset(215, 26), Position = UDim2.fromOffset(0, 118),
 		BackgroundColor3 = SellerState.autoSellFromTrade and Theme.accent or Theme.card2
@@ -3339,12 +3372,16 @@ local function BuildUI()
 	RefreshUI()
 end
 
-Track(GuiService.ErrorMessageChanged:Connect(function(msg)
-	if Alive and msg and msg ~= "" then
-		PushLog("ROBLOX-ERR", tostring(msg))
-		SendErrorDiscordWebhook("GuiService.ErrorMessage", tostring(msg))
+pcall(function()
+	if GuiService and GuiService.ErrorMessageChanged then
+		Track(GuiService.ErrorMessageChanged:Connect(function(msg)
+			if Alive and msg and msg ~= "" then
+				PushLog("ROBLOX-ERR", tostring(msg))
+				SendErrorDiscordWebhook("GuiService.ErrorMessage", tostring(msg))
+			end
+		end))
 	end
-))
+end)
 
 task.spawn(function()
 	local ok, err = pcall(BuildUI)
