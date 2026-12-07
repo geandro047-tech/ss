@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
 -- ============================================================================
-local SCRIPT_VERSION = "v3.4 Seller Fixed"
+local SCRIPT_VERSION = "v3.5 Seller Fixed"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -2157,39 +2157,31 @@ local function CollectInventoryStacks()
 	return stacks
 end
 
-local function RemoveAllUidsForStack(prev, st)
-	local removedAny = false
+local function RemoveStackListing(prev, st)
 	local tried = {}
-	local function tryRm(u)
+	local function rm(u)
 		if u == nil then return end
 		local su = tostring(u)
 		if tried[su] then return end
 		tried[su] = true
-		if InvokeRemoveListing(u) then
-			removedAny = true
-		end
+		InvokeRemoveListing(u)
 	end
 
 	if type(prev) == "table" then
-		tryRm(prev.uid)
-		for _, u in ipairs(prev.uids or {}) do
-			tryRm(u)
-		end
+		rm(prev.uid)
+		for _, u in ipairs(prev.uids or {}) do rm(u) end
 	end
 	if type(st) == "table" then
-		tryRm(st.firstUid)
-		for _, u in ipairs(st.uids or {}) do
-			tryRm(u)
-		end
+		rm(st.firstUid)
+		for _, u in ipairs(st.uids or {}) do rm(u) end
 	end
-	return removedAny
 end
 
 local function ClearDuplicateStackEntries(targetKey, st)
 	local targetNorm = NormalizeName(st.name)
 	for k, entry in pairs(activeStacks) do
 		if k ~= targetKey and NormalizeName(entry.name) == targetNorm then
-			RemoveAllUidsForStack(entry, st)
+			RemoveStackListing(entry, st)
 			activeStacks[k] = nil
 		end
 	end
@@ -2235,8 +2227,8 @@ local function ManualRefreshRapAndRelist()
 				if freshPrice and freshPrice > 0 then
 					ClearWaitingForPrice(st.name)
 					ClearDuplicateStackEntries(sKey, st)
-					RemoveAllUidsForStack(prev, st)
-					task.wait(0.35)
+					RemoveStackListing(prev, st)
+					task.wait(0.4)
 					local usedUid, usedAmt, created = TryCreateStackListing(st, freshPrice)
 					if created then
 						activeStacks[sKey] = {
@@ -2305,7 +2297,7 @@ local function ProcessSellingCycle()
 				if prev and st.allowRelist and (prev.amount ~= targetAmt or tostring(prev.uid) ~= tostring(st.firstUid) or uidsChanged) then
 					handledAny = true
 					ClearDuplicateStackEntries(sKey, st)
-					RemoveAllUidsForStack(prev, st)
+					RemoveStackListing(prev, st)
 					task.wait(0.45)
 
 					local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
@@ -2320,7 +2312,7 @@ local function ProcessSellingCycle()
 							cat = cat,
 						}
 						SellerState.stats.relisted = (SellerState.stats.relisted or 0) + 1
-						PushLog("RELIST", string.format("%s: %d -> %d шт одним лотом по %s (RAP %s)", st.name, prev.amount, usedAmt, Suffix(sellPrice), Suffix(rap)))
+						PushLog("RELIST", string.format("%s: снят -> выставлен x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
 						task.wait(0.3)
 					else
 						activeStacks[sKey] = nil
@@ -2331,6 +2323,10 @@ local function ProcessSellingCycle()
 					if os.clock() >= cdUntil then
 						handledAny = true
 						ClearDuplicateStackEntries(sKey, st)
+						if st.allowRelist then
+							RemoveStackListing(nil, st)
+							task.wait(0.25)
+						end
 						local usedUid, usedAmt, created = TryCreateStackListing(st, sellPrice)
 						if created then
 							failedSkipCooldowns[sKey] = nil
@@ -2357,7 +2353,7 @@ local function ProcessSellingCycle()
 				local prev = activeStacks[sKey]
 				if prev then
 					handledAny = true
-					RemoveAllUidsForStack(prev, st)
+					RemoveStackListing(prev, st)
 					activeStacks[sKey] = nil
 					PushLog("UNLIST", "Снят с продажи (исключён): " .. tostring(st.name))
 					task.wait(0.25)
