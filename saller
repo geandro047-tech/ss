@@ -10,8 +10,17 @@ local SCRIPT_VERSION = "v5 Seller Account Bound"
 -- ACCOUNT BINDING: укажи UserId аккаунта, на котором должен работать Seller.
 -- 0 = безопасно отключить скрипт, пока UserId не задан.
 -- В Sniper нужно указать ДРУГОЙ UserId.
-local TARGET_USER_ID = 12101012656 -- например: 987654321
+local TARGET_USER_ID = 1201012656 -- Seller: SNiPEGODFREEgedrt
 local ACCOUNT_ROLE_NAME = "SELLER"
+-- Жёсткая связка: принимать трейды только от указанного Sniper UserId.
+local LINKED_SNIPER_USER_IDS = { [12094900053] = true }
+-- Список разрешённых имён обоих аккаунтов. При смене ника добавь его сюда
+-- и обнови LINKED_SNIPER_USERNAME / LINKED_SELLER_USERNAME в обоих скриптах.
+local TRADE_ALLOWED_USERNAMES = {
+	SNiPEGODFREEgedrt = true,
+	Sniper228228228228 = true,
+}
+local LINKED_SNIPER_USERNAME = "Sniper228228228228"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 2.0
@@ -878,6 +887,27 @@ local function IsTrustedTradeSender(uid)
 		if ok and isFriend == true then return true, "friend" end
 	end
 	return false, "not trusted"
+end
+
+-- Торговая связка строже общего trusted list: только заранее привязанный Sniper.
+local function IsLinkedSniper(uid)
+	local num = tonumber(uid)
+	if not num or num <= 0 or LINKED_SNIPER_USER_IDS[math.floor(num)] ~= true then return false end
+	if not Players or type(Players.GetPlayerByUserId) ~= "function" then return false end
+	local ok, partner = pcall(function() return Players:GetPlayerByUserId(math.floor(num)) end)
+	if not ok or not partner or type(partner.Name) ~= "string" then return false end
+	local username = partner.Name
+	return TRADE_ALLOWED_USERNAMES[username] == true and username == LINKED_SNIPER_USERNAME
+end
+
+local function FindLinkedSniperOnServer()
+	if not Players then return nil end
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= LocalPlayer and IsLinkedSniper(pl.UserId) then
+			return pl
+		end
+	end
+	return nil
 end
 
 local function SyncSellerBridge()
@@ -1788,19 +1818,20 @@ end
 local function ExtractTradeSessionId(...)
 	for i = 1, select("#", ...) do
 		local a = select(i, ...)
-		if type(a) == "number" and a > 0 and a < 1e12 then
+		-- Numeric Roblox UserIds are not trade/session IDs.
+		if type(a) == "number" and a > 0 and a < 100000 then
 			return math.floor(a)
 		elseif type(a) == "string" and #a > 0 and #a < 64 and not a:match("^%d+$") then
 			return a
 		elseif type(a) == "table" then
-			for _, k in ipairs({ "tradeId", "TradeId", "id", "Id", "sessionId", "SessionId", "guid", "GUID" }) do
+			for _, k in ipairs({ "tradeId", "TradeId", "trade_id", "sessionId", "SessionId", "guid", "GUID" }) do
 				local v = rawget(a, k)
-				if type(v) == "number" and v > 0 then return math.floor(v) end
+				if type(v) == "number" and v > 0 and v < 100000 then return math.floor(v) end
 				if type(v) == "string" and v ~= "" then return v end
 			end
 		end
 	end
-	return ActiveTradeId
+	return nil
 end
 
 local function ScanGuiContainerForTrade(root)
@@ -1936,6 +1967,7 @@ local function TrySetDiamondsInTradeGui(amt)
 end
 
 local function TryOfferPendingGemsInTrade(tradeId, partnerUid)
+	if not IsLinkedSniper(partnerUid) or tonumber(ActivePartnerId) ~= tonumber(partnerUid) then return false end
 	local payout, idx = GetPendingPayoutForPartner(partnerUid)
 	if not payout or not idx then return false end
 	local amt = math.floor(tonumber(payout.amount) or 0)
@@ -2018,9 +2050,17 @@ end
 local ProcessSellingCycle
 
 local function RunTradeSessionLoop(partnerUid, tradeId)
+	if not IsLinkedSniper(partnerUid) then
+		PushLog("TRADE-BLOCK", "Сессия отклонена: UserId не входит в жёсткую связку Sniper: " .. tostring(partnerUid))
+		if tradeId and Remotes.TradeDecline then pcall(function() FireOrInvoke(Remotes.TradeDecline, tradeId) end) end
+		return
+	end
 	if TradeBusy then
-		if tradeId ~= nil then ActiveTradeId = tradeId end
-		if partnerUid ~= nil then ActivePartnerId = partnerUid end
+		if tonumber(ActivePartnerId) ~= tonumber(partnerUid) then
+			PushLog("TRADE-BLOCK", "Чужая сессия во время активного трейда; партнёр не заменён")
+			return
+		end
+		if tradeId ~= nil and (ActiveTradeId == nil or tostring(ActiveTradeId) == tostring(tradeId)) then ActiveTradeId = tradeId end
 		return
 	end
 	TradeBusy = true
@@ -2156,6 +2196,7 @@ local function ClickAcceptButtonInTradePrompt()
 end
 
 local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
+	if not IsLinkedSniper(senderUid) then return false end
 	local pl = nil
 	if senderUid and Players then
 		for _, p in ipairs(Players:GetPlayers()) do
@@ -2165,6 +2206,8 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 			end
 		end
 	end
+	if not pl or not IsLinkedSniper(pl.UserId) then return false end
+	if tonumber(ActivePartnerId) ~= tonumber(senderUid) then return false end
 	if TradingCmds then
 		for _, fnName in ipairs({ "Accept", "AcceptRequest", "Join", "Open", "Respond", "SetAccepted" }) do
 			local fn = rawget(TradingCmds, fnName)
@@ -2201,14 +2244,15 @@ local function AcceptIncomingRequestIfPossible(senderUid, sessionId)
 end
 
 local function SendFallbackTradeRequestToPlayer(pl)
-	if typeof(pl) ~= "Instance" or not pl.UserId then return false end
+	if typeof(pl) ~= "Instance" or not pl.UserId or not IsLinkedSniper(pl.UserId) then return false end
 	if TradingCmds then
 		for _, fnName in ipairs({ "Request", "SendRequest", "Invite" }) do
 			local fn = rawget(TradingCmds, fnName)
 			if type(fn) == "function" then
 				local ok, res = pcall(fn, TradingCmds, pl)
 				if not ok then ok, res = pcall(fn, pl) end
-				if ok then
+				if ok and res ~= false then
+					ActivePartnerId = pl.UserId
 					local sid = ExtractTradeSessionId(res)
 					if sid ~= nil then ActiveTradeId = sid end
 					return true
@@ -2218,7 +2262,8 @@ local function SendFallbackTradeRequestToPlayer(pl)
 	end
 	if Remotes.TradeRequest then
 		local ok, res = FireOrInvoke(Remotes.TradeRequest, pl)
-		if ok then
+		if ok and res ~= false then
+			ActivePartnerId = pl.UserId
 			local sid = ExtractTradeSessionId(res)
 			if sid ~= nil then ActiveTradeId = sid end
 			return true
@@ -2231,25 +2276,34 @@ local function HandleIncomingTradeEvent(a1, a2, a3, a4)
 	if not Alive or SellerState.paused then return end
 	local foundUid = ExtractSenderUserId(a1) or ExtractSenderUserId(a2) or ExtractSenderUserId(a3) or ExtractSenderUserId(a4)
 	local sessionId = ExtractTradeSessionId(a1, a2, a3, a4)
-	if sessionId ~= nil then ActiveTradeId = sessionId end
-
 	if not foundUid then
-		local trustedPl = FindTrustedPlayerOnServer()
-		foundUid = ActivePartnerId or TradeWatchPartnerId or (trustedPl and trustedPl.UserId)
+		PushLog("TRADE-BLOCK", "Входящий запрос без UserId: отказ без попытки угадать отправителя")
+		return
 	end
-
-	if foundUid then
-		if LocalPlayer and foundUid == LocalPlayer.UserId then return end
-		if not IsTrustedTradeSender(foundUid) then
-			return
-		end
-		IncomingTradeSeenForPartner[tostring(foundUid)] = os.clock()
-		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + TRADE_HOP_GRACE_SECONDS)
-		AcceptIncomingRequestIfPossible(foundUid, sessionId)
-		PushLog("TRADE-IN", string.format("Принял входящий запрос трейда от %s (id=%s)", tostring(foundUid), tostring(sessionId or "auto")))
-		if not TradeBusy then
-			task.spawn(function() RunTradeSessionLoop(foundUid, sessionId) end)
-		end
+	if LocalPlayer and foundUid == LocalPlayer.UserId then return end
+	if not IsLinkedSniper(foundUid) then
+		PushLog("TRADE-BLOCK", "Отклонён трейд от постороннего UserId: " .. tostring(foundUid))
+		if sessionId ~= nil and Remotes.TradeDecline then pcall(function() FireOrInvoke(Remotes.TradeDecline, sessionId) end) end
+		return
+	end
+	if TradeBusy and tonumber(ActivePartnerId) ~= tonumber(foundUid) then
+		PushLog("TRADE-BLOCK", "Отклонён параллельный трейд; активный партнёр не заменён")
+		if sessionId ~= nil and Remotes.TradeDecline then pcall(function() FireOrInvoke(Remotes.TradeDecline, sessionId) end) end
+		return
+	end
+	if TradeBusy and sessionId ~= nil and ActiveTradeId ~= nil and tostring(sessionId) ~= tostring(ActiveTradeId) then
+		PushLog("TRADE-BLOCK", "Отклонён второй TradeId от того же партнёра")
+		if Remotes.TradeDecline then pcall(function() FireOrInvoke(Remotes.TradeDecline, sessionId) end) end
+		return
+	end
+	ActivePartnerId = foundUid
+	if sessionId ~= nil then ActiveTradeId = sessionId end
+	IncomingTradeSeenForPartner[tostring(foundUid)] = os.clock()
+	LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + TRADE_HOP_GRACE_SECONDS)
+	AcceptIncomingRequestIfPossible(foundUid, sessionId)
+	PushLog("TRADE-IN", string.format("Принят запрос только от связанного Sniper %s (id=%s)", tostring(foundUid), tostring(sessionId or "auto")))
+	if not TradeBusy then
+		task.spawn(function() RunTradeSessionLoop(foundUid, sessionId) end)
 	end
 end
 
@@ -2265,32 +2319,34 @@ local function BindTradingListeners()
 			elseif low:find("trad", 1, true) and (low:find("set ready", 1, true) or low:find("setready", 1, true) or low:find("ready", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
 					local sid = ExtractTradeSessionId(a1, a2, a3, a4)
-					if sid ~= nil then ActiveTradeId = sid end
 					local uid = ExtractSenderUserId(a1) or ExtractSenderUserId(a2) or ExtractSenderUserId(a3) or ExtractSenderUserId(a4)
-					if not LocalPlayer or not uid or uid ~= LocalPlayer.UserId then
-						PartnerReady = true
-						local partner = uid or ActivePartnerId or TradeWatchPartnerId
-						if partner and not TradeBusy then
-							task.spawn(function() RunTradeSessionLoop(partner, ActiveTradeId) end)
-						end
-					end
+					if not TradeBusy or not IsLinkedSniper(ActivePartnerId) then return end
+					if uid ~= nil and tonumber(uid) ~= tonumber(ActivePartnerId) then return end
+					if sid ~= nil and ActiveTradeId ~= nil and tostring(sid) ~= tostring(ActiveTradeId) then return end
+					if sid ~= nil then ActiveTradeId = sid end
+					if uid == nil and sid == nil then return end
+					PartnerReady = true
 				end))
 			elseif low:find("trad", 1, true) and (low:find("set confirmed", 1, true) or low:find("setconfirmed", 1, true) or low:find("confirm", 1, true)) then
 				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
 					local sid = ExtractTradeSessionId(a1, a2, a3, a4)
-					if sid ~= nil then ActiveTradeId = sid end
 					local uid = ExtractSenderUserId(a1) or ExtractSenderUserId(a2) or ExtractSenderUserId(a3) or ExtractSenderUserId(a4)
-					if not LocalPlayer or not uid or uid ~= LocalPlayer.UserId then
-						PartnerReady = true
-						PartnerConfirmed = true
-						local partner = uid or ActivePartnerId or TradeWatchPartnerId
-						if partner and not TradeBusy then
-							task.spawn(function() RunTradeSessionLoop(partner, ActiveTradeId) end)
-						end
-					end
+					if not TradeBusy or not IsLinkedSniper(ActivePartnerId) then return end
+					if uid ~= nil and tonumber(uid) ~= tonumber(ActivePartnerId) then return end
+					if sid ~= nil and ActiveTradeId ~= nil and tostring(sid) ~= tostring(ActiveTradeId) then return end
+					if sid ~= nil then ActiveTradeId = sid end
+					if uid == nil and sid == nil then return end
+					PartnerReady = true
+					PartnerConfirmed = true
 				end))
 			elseif low:find("trad", 1, true) and (low:find("destroyed", 1, true) or low:find("executing", 1, true) or low:find("completed", 1, true) or low:find("closed", 1, true)) then
-				Track(inst.OnClientEvent:Connect(function()
+				Track(inst.OnClientEvent:Connect(function(a1, a2, a3, a4)
+					if not TradeBusy or not IsLinkedSniper(ActivePartnerId) then return end
+					local sid = ExtractTradeSessionId(a1, a2, a3, a4)
+					local uid = ExtractSenderUserId(a1) or ExtractSenderUserId(a2) or ExtractSenderUserId(a3) or ExtractSenderUserId(a4)
+					if uid ~= nil and tonumber(uid) ~= tonumber(ActivePartnerId) then return end
+					if sid ~= nil and ActiveTradeId ~= nil and tostring(sid) ~= tostring(ActiveTradeId) then return end
+					if uid == nil and sid == nil then return end
 					ActiveTradeId = nil
 					PartnerReady = false
 					PartnerConfirmed = false
@@ -2329,7 +2385,7 @@ local function RecoverMissingOrStuckTrade()
 
 	PrepareGemPayoutQueueIfNeeded()
 
-	local trustedPl = FindTrustedPlayerOnServer()
+	local trustedPl = FindLinkedSniperOnServer()
 	if not trustedPl then
 		TradeWatchStartedAt = 0
 		TradeWatchPartnerId = nil
@@ -2347,9 +2403,12 @@ local function RecoverMissingOrStuckTrade()
 
 	local guiOpen = IsTradeGuiVisible()
 	if guiOpen then
-		AcceptIncomingRequestIfPossible(trustedPl.UserId, ActiveTradeId)
-		if not TradeBusy then
-			task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
+		local lastIncomingAt = IncomingTradeSeenForPartner[tostring(trustedPl.UserId)] or 0
+		if tonumber(ActivePartnerId) == tonumber(trustedPl.UserId) and (now - lastIncomingAt) <= 12 then
+			AcceptIncomingRequestIfPossible(trustedPl.UserId, ActiveTradeId)
+			if not TradeBusy then task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end) end
+		else
+			PushLog("TRADE-BLOCK", "Окно трейда без подтверждённого партнёра; автопринятие запрещено")
 		end
 		return
 	end
