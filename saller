@@ -4,13 +4,13 @@
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH"
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.9 FULL (STRICT LIST ONLY + 8m POST-TRADE HOP + WEBHOOK)
+-- PS99 BOOTH SELLER v5 FULL (STRICT LIST ONLY + 8m POST-TRADE HOP + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.9 Seller Account Bound"
+local SCRIPT_VERSION = "v5 Seller Account Bound"
 -- ACCOUNT BINDING: укажи UserId аккаунта, на котором должен работать Seller.
 -- 0 = безопасно отключить скрипт, пока UserId не задан.
 -- В Sniper нужно указать ДРУГОЙ UserId.
-local TARGET_USER_ID = 0 -- например: 987654321
+local TARGET_USER_ID = 12101012656 -- например: 987654321
 local ACCOUNT_ROLE_NAME = "SELLER"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
