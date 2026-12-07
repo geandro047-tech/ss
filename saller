@@ -1,7 +1,7 @@
 -- ============================================================================
--- PS99 BOOTH SELLER (FIXED + AUTO BOOTH + USERID AUTO-TRADE)
+-- PS99 BOOTH SELLER v4.0 FULL (REHOP TIMERS + GEM PAYOUTS + DISCORD WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v3.7 Seller Fixed"
+local SCRIPT_VERSION = "v4.0 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 1.5
@@ -12,6 +12,11 @@ local RELOCATE_BELOW_SLOTS = MIN_FREE_SLOTS_TARGET
 local TRADE_BATCH_BUYS = 20
 local TRADE_PROFIT_THRESHOLD = 10000000
 local TRADE_HOP_GRACE_SECONDS = 180
+
+local POST_TRADE_HOP_MIN = 180
+local POST_TRADE_HOP_MAX = 240
+local PERIODIC_HOP_SECONDS = 1800
+local DEFAULT_GEM_PAYOUT_THRESHOLD = 200000000
 
 local PREFERRED_BOOTH_IDS = { "10", "11", "12", "13", "14", "15", "16", "17", "18" }
 
@@ -39,6 +44,7 @@ local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ReplicatedFirst = game:GetService("ReplicatedFirst")
 local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
 
 local CoreGui = nil
 pcall(function() CoreGui = game:GetService("CoreGui") end)
@@ -144,6 +150,10 @@ local AddLogRow = function() end
 local RebuildSellList = function() end
 local RefreshTrustedListUI = function() end
 local MarketUI = { Built = false, RefreshSearch = nil }
+
+local SessionStartedAt = os.clock()
+local LastPeriodicHopAt = os.clock()
+local PendingPostTradeHopAt = nil
 
 local function Track(conn)
 	if conn and type(conn.Disconnect) == "function" then
@@ -293,9 +303,9 @@ local Suffixes = { k = 1e3, m = 1e6, b = 1e9, t = 1e12 }
 
 local function Suffix(v)
 	v = tonumber(v) or 0
-	if v >= 1e12 then local x = v/1e12 return x % 1 == 0 and ("%.0ft"):format(x) or ("%.1ft"):format(x)
-	elseif v >= 1e9 then local x = v/1e9 return x % 1 == 0 and ("%.0fb"):format(x) or ("%.1fb"):format(x)
-	elseif v >= 1e6 then local x = v/1e6 return x % 1 == 0 and ("%.0fm"):format(x) or ("%.1fm"):format(x)
+	if v >= 1e12 then local x = v/1e12 return x % 1 == 0 and ("%.0ft"):format(x) or ("%.2ft"):format(x)
+	elseif v >= 1e9 then local x = v/1e9 return x % 1 == 0 and ("%.0fb"):format(x) or ("%.2fb"):format(x)
+	elseif v >= 1e6 then local x = v/1e6 return x % 1 == 0 and ("%.0fm"):format(x) or ("%.2fm"):format(x)
 	elseif v >= 1e3 then local x = v/1e3 return x % 1 == 0 and ("%.0fk"):format(x) or ("%.1fk"):format(x)
 	else return tostring(math.floor(v)) end
 end
@@ -330,6 +340,7 @@ end
 -- ============================================================================
 local SavePath = "ps99_seller_shared_v1.json"
 local BridgePath = "ps99_trade_bridge_v1.json"
+local PendingPriceFile = "ps99_pending_prices_v1.json"
 
 local function ReadJsonFile(path)
 	if type(isfile) == "function" and type(readfile) == "function" then
@@ -416,13 +427,19 @@ local function DefaultSellerState()
 		relocateBelowSlots = RELOCATE_BELOW_SLOTS,
 		minOnlinePlayers = MIN_ONLINE_PLAYERS,
 		acceptFriends = true,
+		sniperCount = 1,
+		gemPayoutThreshold = DEFAULT_GEM_PAYOUT_THRESHOLD,
+		accumulatedGemsProfit = 0,
+		webhookUrl = "",
+		notifyErrors = true,
 		trustedUserIds = {},
 		categories = catDefaults,
 		petSubrules = petSub,
 		items = {},
 		lockedPrices = {},
+		pendingPrices = {},
 		logs = {},
-		stats = { tradedIn = 0, listed = 0, relisted = 0, relocated = 0 },
+		stats = { tradedIn = 0, listed = 0, relisted = 0, relocated = 0, soldCount = 0, gemsSent = 0 },
 	}
 end
 
@@ -443,6 +460,15 @@ local function LoadSellerState()
 	if type(raw.relocateBelowSlots) == "number" then d.relocateBelowSlots = math.max(1, math.floor(raw.relocateBelowSlots)) end
 	if type(raw.minOnlinePlayers) == "number" then d.minOnlinePlayers = math.max(1, math.floor(raw.minOnlinePlayers)) end
 	if type(raw.acceptFriends) == "boolean" then d.acceptFriends = raw.acceptFriends end
+	if tonumber(raw.sniperCount) then d.sniperCount = (tonumber(raw.sniperCount) >= 2) and 2 or 1 end
+	if tonumber(raw.gemPayoutThreshold) and tonumber(raw.gemPayoutThreshold) > 0 then
+		d.gemPayoutThreshold = math.floor(tonumber(raw.gemPayoutThreshold))
+	end
+	if tonumber(raw.accumulatedGemsProfit) and tonumber(raw.accumulatedGemsProfit) >= 0 then
+		d.accumulatedGemsProfit = math.floor(tonumber(raw.accumulatedGemsProfit))
+	end
+	if type(raw.webhookUrl) == "string" then d.webhookUrl = raw.webhookUrl end
+	if type(raw.notifyErrors) == "boolean" then d.notifyErrors = raw.notifyErrors end
 
 	if type(raw.trustedUserIds) == "table" then
 		for uidKey, allowed in pairs(raw.trustedUserIds) do
@@ -504,6 +530,14 @@ local function LoadSellerState()
 		end
 	end
 
+	if type(raw.pendingPrices) == "table" then
+		for k, v in pairs(raw.pendingPrices) do
+			if type(v) == "table" and type(v.name) == "string" then
+				d.pendingPrices[tostring(k)] = v
+			end
+		end
+	end
+
 	if type(raw.logs) == "table" then
 		for _, entry in ipairs(raw.logs) do
 			if type(entry) == "table" then
@@ -543,6 +577,168 @@ local function PushLog(kind, text)
 	AddLogRow(rec)
 	SaveSellerNow(false)
 	RequestUiRefresh(false)
+end
+
+-- ============================================================================
+-- ВЕБХУК DISCORD (ПРОДАЖИ, ТРЕЙДЫ, НЕИЗВЕСТНЫЕ ЦЕНЫ, ОШИБКИ)
+-- ============================================================================
+local activeStacks = {}
+local MarketSync = {
+	PriceUrl = "https://ps99rap.com/api/items",
+	CachePath = "ps99_market_cache_shared_v46.json",
+	Items = {},
+	ByName = {},
+	LoadedOnce = false,
+	LastPriceUpdate = 0,
+	Busy = false,
+}
+
+local function GetCurrentDiamondsBalance()
+	local Library = ReplicatedStorage:FindFirstChild("Library")
+	local ClientLib = Library and Library:FindFirstChild("Client")
+	local SaveMod = ClientLib and ClientLib:FindFirstChild("Save")
+	if SaveMod and type(require) == "function" then
+		local okM, mod = pcall(require, SaveMod)
+		if okM and mod and type(mod.Get) == "function" then
+			local ok, data = pcall(mod.Get)
+			if ok and type(data) == "table" and tonumber(data.Diamonds) then
+				return math.max(0, math.floor(tonumber(data.Diamonds)))
+			end
+		end
+	end
+	if LocalPlayer and LocalPlayer:FindFirstChild("leaderstats") then
+		for _, ch in ipairs(LocalPlayer.leaderstats:GetChildren()) do
+			local low = string.lower(ch.Name)
+			if low:find("diamond", 1, true) or low:find("gem", 1, true) then
+				local n = tonumber(ch.Value)
+				if n then return math.max(0, math.floor(n)) end
+			end
+		end
+	end
+	return 0
+end
+
+local function ResolveItemImageUrl(itemName)
+	local cached = MarketSync and MarketSync.ByName and MarketSync.ByName[NormalizeName(itemName)]
+	local assetId = cached and tonumber(cached.iconId or cached.assetId or cached.thumbnailId or cached.id)
+	if assetId and assetId > 0 then
+		return string.format("https://www.roblox.com/Thumbs/Asset.ashx?width=420&height=420&assetId=%d", assetId)
+	end
+	return nil
+end
+
+local function GetActiveBoothCount()
+	local cnt = 0
+	for _ in pairs(activeStacks) do cnt += 1 end
+	return cnt
+end
+
+local function PostDiscordJson(payload)
+	local url = tostring(SellerState.webhookUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if url == "" or not url:match("^https?://") then return false end
+	local encoded = HttpService:JSONEncode(payload)
+	local reqFn = (type(request) == "function" and request)
+		or (type(http_request) == "function" and http_request)
+		or (syn and type(syn.request) == "function" and syn.request)
+		or (http and type(http.request) == "function" and http.request)
+	if reqFn then
+		local ok, res = pcall(reqFn, {
+			Url = url,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = encoded,
+		})
+		if ok and res and (res.StatusCode == 200 or res.StatusCode == 204 or res.Success == true) then
+			return true
+		end
+	end
+	local okHttp = pcall(function()
+		HttpService:PostAsync(url, encoded, Enum.HttpContentType.ApplicationJson, false)
+	end)
+	return okHttp
+end
+
+local function SendSaleDiscordWebhook(itemName, qty, gainedAmount)
+	local bal = GetCurrentDiamondsBalance()
+	local boothCnt = GetActiveBoothCount()
+	local thumb = ResolveItemImageUrl(itemName)
+	local desc = table.concat({
+		string.format("📦 **Sold:** `%s x%d`", tostring(itemName), math.max(1, tonumber(qty) or 1)),
+		string.format("💎 **Gained:** `%s`", Suffix(gainedAmount or 0)),
+		string.format("🪧 **Booth Count:** `%d`", boothCnt),
+		string.format("🏦 **Current Diamonds:** `%s`", Suffix(bal)),
+	}, "\n")
+
+	local embed = {
+		title = "has sold an item!",
+		description = desc,
+		color = 3066993,
+		timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+	}
+	if thumb then
+		embed.thumbnail = { url = thumb }
+	end
+
+	task.spawn(function()
+		PostDiscordJson({ embeds = { embed } })
+	end)
+end
+
+local function SendTradeReceivedDiscordWebhook(partnerUid, itemsList, totalRapValue)
+	local lines = {
+		string.format("🤝 **Trade Received** (From: `%s`)", tostring(partnerUid)),
+		string.format("💎 **Trade Value:** `%s`", Suffix(totalRapValue or 0)),
+	}
+	if type(itemsList) == "table" and #itemsList > 0 then
+		lines[#lines + 1] = "📦 **Items:** " .. table.concat(itemsList, ", ")
+	end
+	local embed = {
+		title = "received trade items!",
+		description = table.concat(lines, "\n"),
+		color = 3447003,
+		timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+	}
+	task.spawn(function()
+		PostDiscordJson({ embeds = { embed } })
+	end)
+end
+
+local function SendUnknownPriceDiscordWebhook(itemName, category, qty)
+	local thumb = ResolveItemImageUrl(itemName)
+	local embed = {
+		title = "unknown item price — manual check needed",
+		description = table.concat({
+			string.format("⚠️ **Item:** `%s`", tostring(itemName)),
+			string.format("🏷️ **Category:** `%s`", tostring(category or "Misc")),
+			string.format("📦 **Amount:** `%d`", math.max(1, tonumber(qty) or 1)),
+			"✏️ **Action:** Не удалось опознать цену предмета — задай прайс вручную в меню скрипта.",
+		}, "\n"),
+		color = 15105570,
+		timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+	}
+	if thumb then
+		embed.thumbnail = { url = thumb }
+	end
+	task.spawn(function()
+		PostDiscordJson({ embeds = { embed } })
+	end)
+end
+
+local function SendErrorDiscordWebhook(sourceTag, errText)
+	if SellerState.notifyErrors == false then return end
+	local embed = {
+		title = "seller error / disconnect alert",
+		description = table.concat({
+			string.format("❗ **Source:** `%s`", tostring(sourceTag or "Runtime")),
+			string.format("📄 **Error:** `%s`", tostring(errText or "Unknown")),
+			string.format("🏦 **Current Diamonds:** `%s`", Suffix(GetCurrentDiamondsBalance())),
+		}, "\n"),
+		color = 15158332,
+		timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+	}
+	task.spawn(function()
+		PostDiscordJson({ embeds = { embed } })
+	end)
 end
 
 local function AllowItemForSale(itemName, rawCategory, fromTrade)
@@ -599,8 +795,10 @@ local function RemoveTrustedUserId(uidStr)
 end
 
 -- ============================================================================
--- МОСТ ДЛЯ СВЯЗКИ SELLER + SNIPER
+-- МОСТ ДЛЯ СВЯЗКИ SELLER + SNIPER И ПЕРЕДАЧА ГЕМОВ (1 ИЛИ 2 СНАЙПЕРА)
 -- ============================================================================
+local PendingPayoutsQueue = {}
+
 local function GetTrustedUserIdList()
 	local list = {}
 	for uidStr, allowed in pairs(SellerState.trustedUserIds or {}) do
@@ -611,6 +809,21 @@ local function GetTrustedUserIdList()
 	end
 	table.sort(list)
 	return list
+end
+
+local function IsTrustedTradeSender(uid)
+	uid = tonumber(uid)
+	if not uid or uid <= 0 then return false, "invalid" end
+	if SellerState.trustedUserIds[tostring(math.floor(uid))] == true then
+		return true, "UserId"
+	end
+	if SellerState.acceptFriends == true and LocalPlayer then
+		local ok, isFriend = pcall(function()
+			return LocalPlayer:IsFriendsWith(math.floor(uid))
+		end)
+		if ok and isFriend == true then return true, "friend" end
+	end
+	return false, "not trusted"
 end
 
 local function SyncSellerBridge()
@@ -624,6 +837,10 @@ local function SyncSellerBridge()
 	bridge.minOnlinePlayers = SellerState.minOnlinePlayers or MIN_ONLINE_PLAYERS
 	bridge.batchBuys = TRADE_BATCH_BUYS
 	bridge.profitThreshold = TRADE_PROFIT_THRESHOLD
+	bridge.sniperCount = SellerState.sniperCount or 1
+	bridge.gemPayoutThreshold = SellerState.gemPayoutThreshold or DEFAULT_GEM_PAYOUT_THRESHOLD
+	bridge.accumulatedGemsProfit = SellerState.accumulatedGemsProfit or 0
+	bridge.pendingPayouts = PendingPayoutsQueue
 	bridge.trustedUserIds = GetTrustedUserIdList()
 	bridge.acceptFriends = SellerState.acceptFriends == true
 	bridge.tradeBusy = TradeBusy == true
@@ -631,8 +848,80 @@ local function SyncSellerBridge()
 	WriteJsonFile(BridgePath, bridge)
 end
 
+local function GetTargetSnipersForPayout()
+	local bridge = ReadJsonFile(BridgePath) or env.PS99_TRADE_BRIDGE or {}
+	local now = os.time()
+	local candidates = {}
+	local seen = {}
+
+	if type(bridge.activeSnipers) == "table" then
+		for _, entry in ipairs(bridge.activeSnipers) do
+			local uid = tonumber(type(entry) == "table" and (entry.userId or entry.UserId) or entry)
+			local upd = type(entry) == "table" and (tonumber(entry.updatedAt) or now) or now
+			if uid and uid > 0 and (now - upd) <= 180 and not seen[uid] then
+				seen[uid] = true
+				candidates[#candidates + 1] = {
+					userId = uid,
+					jobId = type(entry) == "table" and entry.jobId or nil,
+				}
+			end
+		end
+	end
+
+	for _, uid in ipairs(GetTrustedUserIdList()) do
+		if not seen[uid] then
+			seen[uid] = true
+			candidates[#candidates + 1] = { userId = uid, jobId = nil }
+		end
+	end
+
+	local desiredCount = (SellerState.sniperCount == 2) and 2 or 1
+	local out = {}
+	for i = 1, math.min(desiredCount, #candidates) do
+		out[#out + 1] = candidates[i]
+	end
+	return out
+end
+
+local function PrepareGemPayoutQueueIfNeeded()
+	local threshold = tonumber(SellerState.gemPayoutThreshold) or DEFAULT_GEM_PAYOUT_THRESHOLD
+	local profit = tonumber(SellerState.accumulatedGemsProfit) or 0
+	if profit < threshold or #PendingPayoutsQueue > 0 then return end
+
+	local targets = GetTargetSnipersForPayout()
+	if #targets == 0 then return end
+
+	if SellerState.sniperCount == 2 and #targets >= 2 then
+		local part1 = math.floor(profit / 2)
+		local part2 = profit - part1
+		if part1 > 0 then
+			PendingPayoutsQueue[#PendingPayoutsQueue + 1] = { targetUid = targets[1].userId, amount = part1, slot = 1 }
+		end
+		if part2 > 0 then
+			PendingPayoutsQueue[#PendingPayoutsQueue + 1] = { targetUid = targets[2].userId, amount = part2, slot = 2 }
+		end
+	else
+		PendingPayoutsQueue[#PendingPayoutsQueue + 1] = { targetUid = targets[1].userId, amount = profit, slot = 1 }
+	end
+
+	SyncSellerBridge()
+	PushLog("PAYOUT-READY", string.format("Накоплено %s (порог %s) -> в очереди выплат %d снайпер(а)",
+		Suffix(profit), Suffix(threshold), #PendingPayoutsQueue))
+end
+
+local function GetPendingPayoutForPartner(partnerUid)
+	local numPartner = tonumber(partnerUid)
+	if not numPartner then return nil, nil end
+	for idx, item in ipairs(PendingPayoutsQueue) do
+		if tonumber(item.targetUid) == numPartner and (tonumber(item.amount) or 0) > 0 then
+			return item, idx
+		end
+	end
+	return nil, nil
+end
+
 -- ============================================================================
--- ПЕРЕХОД ИЗ ОСНОВНОГО МИРА В PLAZA + ПОЛУЗАБИТЫЕ СЕРВЕРА
+-- ПЕРЕХОД ИЗ ОСНОВНОГО МИРА В PLAZA + ПОЛУЗАБИТЫЕ СЕРВЕРА + ТАЙМЕРЫ РЕХОПА
 -- ============================================================================
 local function HttpGetRaw(url)
 	local req = (syn and syn.request) or http_request or request or (http and http.request)
@@ -668,21 +957,6 @@ local function EstimateCurrentFreeSlots()
 	local maxPl = GetServerMaxPlayers()
 	local curPl = EstimateCurrentPlayerCount()
 	return math.max(0, maxPl - curPl)
-end
-
-local function IsTrustedTradeSender(uid)
-	uid = tonumber(uid)
-	if not uid or uid <= 0 then return false, "invalid" end
-	if SellerState.trustedUserIds[tostring(math.floor(uid))] == true then
-		return true, "UserId"
-	end
-	if SellerState.acceptFriends == true and LocalPlayer then
-		local ok, isFriend = pcall(function()
-			return LocalPlayer:IsFriendsWith(math.floor(uid))
-		end)
-		if ok and isFriend == true then return true, "friend" end
-	end
-	return false, "not trusted"
 end
 
 local function HasTrustedOrFriendOnServer()
@@ -743,6 +1017,9 @@ end
 local function TeleportToSuitablePlaza(reason)
 	if Hopping or not Alive then return false end
 	Hopping = true
+	PendingPostTradeHopAt = nil
+	LastPeriodicHopAt = os.clock()
+	ClearTable(activeStacks)
 	SetStatus(reason or "Поиск полузабитой Trading Plaza...")
 	QueueSellerOnTeleport()
 
@@ -756,6 +1033,7 @@ local function TeleportToSuitablePlaza(reason)
 		end)
 		if not okTp then
 			PushLog("HOP-ERROR", "TeleportToPlaceInstance: " .. tostring(tpErr))
+			SendErrorDiscordWebhook("TeleportToPlaceInstance", tostring(tpErr))
 			if game.PlaceId ~= PLAZA_PLACE_ID then
 				pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
 			else
@@ -784,6 +1062,23 @@ local function TeleportToSuitablePlaza(reason)
 	return true
 end
 
+local function CheckScheduledRehopTimers()
+	if TradeBusy or Hopping or not Alive or SellerState.paused then return false end
+	if game.PlaceId ~= PLAZA_PLACE_ID then return false end
+	local now = os.clock()
+
+	if PendingPostTradeHopAt and now >= PendingPostTradeHopAt then
+		PendingPostTradeHopAt = nil
+		return TeleportToSuitablePlaza("Плановый рехоп через 3–4 мин после трейда (сборка стаков)")
+	end
+
+	if (now - LastPeriodicHopAt) >= PERIODIC_HOP_SECONDS then
+		return TeleportToSuitablePlaza("Плановый рехоп каждые 30 минут")
+	end
+
+	return false
+end
+
 local function EnsureInValidPlazaServer()
 	if Hopping or not Alive or SellerState.paused then return false end
 
@@ -799,6 +1094,10 @@ local function EnsureInValidPlazaServer()
 	if TradeBusy then
 		LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + TRADE_HOP_GRACE_SECONDS)
 		return true
+	end
+
+	if CheckScheduledRehopTimers() then
+		return false
 	end
 
 	local freeNow = EstimateCurrentFreeSlots()
@@ -1147,21 +1446,20 @@ local function EnsureBoothOpen()
 	end
 
 	SetStatus("Не удалось занять стенд; повтор через паузу")
+	SendErrorDiscordWebhook("Booth", "Не удалось занять стенд в Plaza")
 	return HasOwnBooth()
 end
 
 -- ============================================================================
 -- МАРКЕТ, RAP И ФИКСАЦИЯ ЦЕНЫ
 -- ============================================================================
-local MarketSync = {
-	PriceUrl = "https://ps99rap.com/api/items",
-	CachePath = "ps99_market_cache_shared_v46.json",
-	Items = {},
-	ByName = {},
-	LoadedOnce = false,
-	LastPriceUpdate = 0,
-	Busy = false,
-}
+MarketSync.PriceUrl = "https://ps99rap.com/api/items"
+MarketSync.CachePath = "ps99_market_cache_shared_v46.json"
+MarketSync.Items = {}
+MarketSync.ByName = {}
+MarketSync.LoadedOnce = false
+MarketSync.LastPriceUpdate = 0
+MarketSync.Busy = false
 
 function MarketSync:LoadCache(forceDisk)
 	if self.LoadedOnce and not forceDisk and #self.Items > 0 then
@@ -1184,19 +1482,20 @@ function MarketSync:LoadCache(forceDisk)
 	self.LoadedOnce = true
 end
 
-function MarketSync:MergeItem(name, cat, rap)
+function MarketSync:MergeItem(name, cat, rap, iconId)
 	if type(name) ~= "string" or name == "" then return end
 	local key = NormalizeName(name)
 	if key == "" then return end
 	local normCat = NormalizeCategory(cat, name)
 	local ex = self.ByName[key]
 	if not ex then
-		ex = { name = name, category = normCat, rap = 0 }
+		ex = { name = name, category = normCat, rap = 0, iconId = tonumber(iconId) }
 		self.ByName[key] = ex
 		self.Items[#self.Items + 1] = ex
 	end
 	if normCat ~= "" then ex.category = normCat end
 	if tonumber(rap) and tonumber(rap) > 0 then ex.rap = tonumber(rap) end
+	if tonumber(iconId) and tonumber(iconId) > 0 then ex.iconId = tonumber(iconId) end
 end
 
 function MarketSync:SeedDefaultCatalog()
@@ -1224,7 +1523,8 @@ function MarketSync:Refresh(force)
 						local n = row.name or row.displayName or row.configName or tostring(id)
 						local c = row.category or row.class or row.type or "Misc"
 						local r = tonumber(row.rap or row.RAP or row.avg or row.average or row.value) or 0
-						self:MergeItem(n, c, r)
+						local ic = tonumber(row.iconId or row.assetId or row.thumbnailId)
+						self:MergeItem(n, c, r, ic)
 					end
 				end
 				self.LastPriceUpdate = os.time()
@@ -1385,7 +1685,7 @@ local function ComputeListingPrice(itemName, category, itemData)
 end
 
 -- ============================================================================
--- СИСТЕМА ТРЕЙДОВ (ПРИЁМ ОТ SNIPER + ФОЛБЭК ЗАПРОС + НАДЁЖНОЕ ПОДТВЕРЖДЕНИЕ)
+-- СИСТЕМА ТРЕЙДОВ (ПРИЁМ ОТ SNIPER + ВЫПЛАТА ГЕМОВ + 3-4 МИН РЕХОП ПОСЛЕ ТРЕЙДА)
 -- ============================================================================
 local TRADE_FALLBACK_WAIT_SECONDS = 8
 local TRADE_FALLBACK_RETRY_SECONDS = 10
@@ -1539,28 +1839,66 @@ local function CaptureInventorySnapshot()
 	return snapshot
 end
 
-local function MarkInventoryDelta(beforeSnapshot)
+local function MarkInventoryDelta(beforeSnapshot, partnerUid)
 	local afterSnapshot = CaptureInventorySnapshot()
-	local addedCount, addedNames = 0, {}
+	local addedCount, addedNames, totalRap = 0, {}, 0
 	for uid, after in pairs(afterSnapshot) do
 		local before = beforeSnapshot[uid]
 		local isNew = before == nil
 		local increased = before and after.amount > (before.amount or 0)
 		if (isNew or increased) and after.name ~= "" then
+			local deltaAmt = isNew and after.amount or (after.amount - (before.amount or 0))
 			AllowItemForSale(after.name, after.category, true)
 			LockPriceForItem(after.name, after.category, after.rawData, false)
+			local rapSingle = GetLiveRap(after.name, after.category, after.rawData)
+			totalRap += (rapSingle * math.max(1, deltaAmt))
 			addedCount += 1
-			addedNames[after.name] = true
+			addedNames[#addedNames + 1] = string.format("%s x%d", after.name, math.max(1, deltaAmt))
 		end
 	end
 	if addedCount > 0 then
 		SaveSellerNow(true)
 		pcall(RebuildSellList)
+		SendTradeReceivedDiscordWebhook(partnerUid, addedNames, totalRap)
 	end
-	local names = {}
-	for name in pairs(addedNames) do names[#names + 1] = name end
-	table.sort(names)
-	return addedCount, names
+	return addedCount, addedNames
+end
+
+local function TryOfferPendingGemsInTrade(tradeId, partnerUid)
+	local payout, idx = GetPendingPayoutForPartner(partnerUid)
+	if not payout or not idx then return false end
+	local amt = math.floor(tonumber(payout.amount) or 0)
+	if amt <= 0 then return false end
+
+	local offered = false
+	if TradingCmds then
+		for _, fnName in ipairs({ "SetDiamonds", "AddDiamonds", "OfferDiamonds", "SetGems" }) do
+			local fn = rawget(TradingCmds, fnName)
+			if type(fn) == "function" then
+				pcall(fn, TradingCmds, amt)
+				pcall(fn, amt)
+				offered = true
+			end
+		end
+	end
+	if Network then
+		for _, inst in ipairs(Network:GetDescendants()) do
+			if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") then
+				local low = string.lower(tostring(inst.Name or ""))
+				if low:find("trade", 1, true) and (low:find("diamond", 1, true) or low:find("gem", 1, true) or low:find("offer", 1, true)) then
+					if tradeId ~= nil then FireOrInvoke(inst, tradeId, amt) end
+					FireOrInvoke(inst, amt)
+					offered = true
+				end
+			end
+		end
+	end
+
+	if offered then
+		payout._offeredAmt = amt
+		PushLog("GEM-PAYOUT", string.format("Выставил %s гемов снайперу %s", Suffix(amt), tostring(partnerUid)))
+	end
+	return offered
 end
 
 local function SendTradeReadyStep(tradeId)
@@ -1630,6 +1968,7 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 	local lastAliveAt = 0
 	local lastReadyTryAt = 0
 	local lastConfirmTryAt = 0
+	local gemsOffered = false
 
 	PushLog("TRADE", string.format("Сессия трейда с %s (id=%s)", tostring(partnerUid), tostring(ActiveTradeId or "gui/auto")))
 
@@ -1637,6 +1976,10 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 		while Alive and not SellerState.paused and (os.clock() - startClock) < 150 do
 			LowSlotsHoldUntil = math.max(LowSlotsHoldUntil, os.clock() + 15)
 			local guiOpen = IsTradeGuiVisible()
+
+			if not gemsOffered and (guiOpen or ActiveTradeId ~= nil) then
+				gemsOffered = TryOfferPendingGemsInTrade(ActiveTradeId, partnerUid)
+			end
 
 			if ActiveTradeId and Remotes.TradeAlive and (os.clock() - lastAliveAt) >= 0.9 then
 				lastAliveAt = os.clock()
@@ -1669,11 +2012,31 @@ local function RunTradeSessionLoop(partnerUid, tradeId)
 
 	if not okLoop then
 		PushLog("TRADE-ERR", tostring(errLoop))
+		SendErrorDiscordWebhook("TradeLoop", tostring(errLoop))
 	end
 
 	task.wait(1.0)
-	local addedCount, names = MarkInventoryDelta(beforeSnapshot)
+	local addedCount, names = MarkInventoryDelta(beforeSnapshot, partnerUid)
+
+	-- Списываем переданную снайперу долю гемов, если трейд был подтверждён
+	for i = #PendingPayoutsQueue, 1, -1 do
+		local p = PendingPayoutsQueue[i]
+		if tonumber(p.targetUid) == tonumber(partnerUid) and (p._offeredAmt or 0) > 0 and SelfConfirmedSent then
+			local sentAmt = math.floor(tonumber(p._offeredAmt) or 0)
+			SellerState.accumulatedGemsProfit = math.max(0, (tonumber(SellerState.accumulatedGemsProfit) or 0) - sentAmt)
+			SellerState.stats.gemsSent = (SellerState.stats.gemsSent or 0) + sentAmt
+			table.remove(PendingPayoutsQueue, i)
+			PushLog("GEM-SENT", string.format("Передано %s гемов снайперу %s", Suffix(sentAmt), tostring(partnerUid)))
+		end
+	end
+
 	SellerState.stats.tradedIn = (SellerState.stats.tradedIn or 0) + 1
+
+	-- Рехоп через 3–4 минуты (180–240 сек) после успешного трейда для объединения лотов на стенде
+	local delaySec = math.random(POST_TRADE_HOP_MIN, POST_TRADE_HOP_MAX)
+	PendingPostTradeHopAt = os.clock() + delaySec
+	PushLog("HOP-TIMER", string.format("Рехоп после трейда запланирован через %d сек", delaySec))
+
 	SaveSellerNow(true)
 
 	if addedCount > 0 then
@@ -1941,6 +2304,8 @@ end
 local function RecoverMissingOrStuckTrade()
 	if not Alive or SellerState.paused or Hopping then return end
 
+	PrepareGemPayoutQueueIfNeeded()
+
 	local trustedPl = FindTrustedPlayerOnServer()
 	if not trustedPl then
 		TradeWatchStartedAt = 0
@@ -1976,8 +2341,15 @@ local function RecoverMissingOrStuckTrade()
 		return
 	end
 
+	local hasPayoutForPartner = select(1, GetPendingPayoutForPartner(trustedPl.UserId)) ~= nil
 	if not TradeBusy and ActiveTradeId == nil and not guiOpen then
-		if (now - TradeWatchStartedAt) >= TRADE_FALLBACK_WAIT_SECONDS and (now - LastFallbackSentAt) >= TRADE_FALLBACK_RETRY_SECONDS then
+		if hasPayoutForPartner and (now - LastFallbackSentAt) >= TRADE_FALLBACK_RETRY_SECONDS then
+			LastFallbackSentAt = now
+			if SendFallbackTradeRequestToPlayer(trustedPl) then
+				PushLog("PAYOUT-REQ", string.format("Отправил запрос трейда для выплаты гемов %s (%d)", trustedPl.Name, trustedPl.UserId))
+				task.spawn(function() RunTradeSessionLoop(trustedPl.UserId, ActiveTradeId) end)
+			end
+		elseif (now - TradeWatchStartedAt) >= TRADE_FALLBACK_WAIT_SECONDS and (now - LastFallbackSentAt) >= TRADE_FALLBACK_RETRY_SECONDS then
 			LastFallbackSentAt = now
 			if SendFallbackTradeRequestToPlayer(trustedPl) then
 				PushLog("TRADE-FALLBACK", string.format("Запрос не прошёл за %.0fs — отправил трейд %s (%d)", now - TradeWatchStartedAt, trustedPl.Name, trustedPl.UserId))
@@ -1988,39 +2360,14 @@ local function RecoverMissingOrStuckTrade()
 end
 
 -- ============================================================================
--- ВЫСТАВЛЕНИЕ ЛОТОВ И РУЧНОЕ ОБНОВЛЕНИЕ RAP
+-- ОТСЛЕЖИВАНИЕ ПРОДАЖ + ВЫСТАВЛЕНИЕ ЛОТОВ + РУЧНОЕ ОБНОВЛЕНИЕ RAP
 -- ============================================================================
-local activeStacks = {}
 local failedSkipCooldowns = {}
-local PendingPriceFile = "ps99_pending_prices_v1.json"
 local NotifiedMissingPriceKeys = {}
+local LastObservedGemBalance = GetCurrentDiamondsBalance()
 
 SellerState.pendingPrices = SellerState.pendingPrices or {}
 SellerState.webhookUrl = SellerState.webhookUrl or ""
-
-local function DoHttpPostJson(url, payloadTable)
-	if type(url) ~= "string" or not url:match("^https?://") then return false end
-	local encoded = HttpService:JSONEncode(payloadTable)
-	local reqFn = (type(request) == "function" and request)
-		or (type(http_request) == "function" and http_request)
-		or (syn and type(syn.request) == "function" and syn.request)
-		or (http and type(http.request) == "function" and http.request)
-	if reqFn then
-		local ok, res = pcall(reqFn, {
-			Url = url,
-			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json" },
-			Body = encoded,
-		})
-		if ok and res and (res.StatusCode == 200 or res.StatusCode == 204 or res.Success == true) then
-			return true
-		end
-	end
-	local okHttp = pcall(function()
-		HttpService:PostAsync(url, encoded, Enum.HttpContentType.ApplicationJson, false)
-	end)
-	return okHttp
-end
 
 local function SyncPendingPricesStore()
 	local list = {}
@@ -2064,19 +2411,8 @@ local function RegisterWaitingForPrice(st, cat)
 
 	if isNew or not NotifiedMissingPriceKeys[key] then
 		NotifiedMissingPriceKeys[key] = os.clock()
-		PushLog("NEED-PRICE", string.format("Нет RAP/цены для '%s' [%s] (x%d) — ждёт подтверждения цены", st.name, tostring(cat or st.category), st.totalAmount or 1))
-		if SellerState.webhookUrl and SellerState.webhookUrl ~= "" then
-			task.spawn(function()
-				DoHttpPostJson(SellerState.webhookUrl, {
-					content = string.format(
-						"⚠️ **Нужна цена для предмета:** `%s` (`%s`, кол-во: `%d`)\nПредмета нет в RAP/маркете — выставь цену вручную в скрипте (вкладка «Каталог и список» или `ps99_seller_shared_v1.json`).",
-						tostring(st.name),
-						tostring(cat or st.category),
-						tonumber(st.totalAmount) or 1
-					),
-				})
-			end)
-		end
+		PushLog("NEED-PRICE", string.format("Не удалось опознать цену '%s' [%s] (x%d) — задай цену вручную", st.name, tostring(cat or st.category), st.totalAmount or 1))
+		SendUnknownPriceDiscordWebhook(st.name, cat or st.category, st.totalAmount or 1)
 	end
 end
 
@@ -2155,6 +2491,44 @@ local function CollectInventoryStacks()
 		end
 	end
 	return stacks
+end
+
+local function DetectSoldListings(currentStacks)
+	if TradeBusy then
+		LastObservedGemBalance = GetCurrentDiamondsBalance()
+		return
+	end
+
+	local curGems = GetCurrentDiamondsBalance()
+	local gemDiff = curGems - LastObservedGemBalance
+	LastObservedGemBalance = curGems
+
+	for sKey, prev in pairs(activeStacks) do
+		local cur = currentStacks[sKey]
+		local prevAmt = tonumber(prev.amount) or 1
+		local curAmt = cur and (tonumber(cur.totalAmount) or 0) or 0
+		if curAmt < prevAmt then
+			local soldQty = prevAmt - curAmt
+			local unitPrice = tonumber(prev.price) or 0
+			local gained = (gemDiff > 0) and gemDiff or (unitPrice * soldQty)
+			if gemDiff > 0 then gemDiff = 0 end
+
+			SellerState.stats.soldCount = (SellerState.stats.soldCount or 0) + soldQty
+			SellerState.accumulatedGemsProfit = (tonumber(SellerState.accumulatedGemsProfit) or 0) + math.max(0, math.floor(gained))
+
+			PushLog("SOLD", string.format("%s x%d за %s", tostring(prev.name), soldQty, Suffix(gained)))
+			SendSaleDiscordWebhook(prev.name, soldQty, gained)
+			PrepareGemPayoutQueueIfNeeded()
+
+			if curAmt <= 0 then
+				activeStacks[sKey] = nil
+			else
+				prev.amount = curAmt
+				prev.uids = cur.uids
+			end
+			SaveSellerNow(false)
+		end
+	end
 end
 
 local function RemoveStackListing(prev, st)
@@ -2291,6 +2665,9 @@ local function ProcessSellingCycle()
 		end
 
 		local stacks = CollectInventoryStacks()
+		DetectSoldListings(stacks)
+		PrepareGemPayoutQueueIfNeeded()
+
 		local handledAny = false
 
 		for sKey, st in pairs(stacks) do
@@ -2496,18 +2873,19 @@ local function BuildUI()
 
 	for _, t in ipairs({
 		{ "Главная", "Home" }, { "Категории и Pet", "Cats" },
-		{ "Каталог и список", "Market" }, { "Трейды (ID/друзья)", "Trade" }, { "Лог", "Log" }
+		{ "Каталог и список", "Market" }, { "Трейды и выплаты", "Trade" }, { "Лог", "Log" }
 	}) do
 		Btn(tabBar, t[1], { Size = UDim2.fromOffset(146, 30) }, function() ShowPage(t[2]) end)
 	end
 
 	-- ГЛАВНАЯ
-	local homeCard = New("Frame", { Size = UDim2.new(1, 0, 0, 210), BackgroundColor3 = Theme.card, BorderSizePixel = 0 }, pHome)
+	local homeCard = New("Frame", { Size = UDim2.new(1, 0, 0, 220), BackgroundColor3 = Theme.card, BorderSizePixel = 0 }, pHome)
 	Round(homeCard, 10); Stroke(homeCard); Pad(homeCard, 12, 12, 12, 12)
 	New("UIListLayout", { Padding = UDim.new(0, 10) }, homeCard)
 
 	local statLbl = Lbl(homeCard, "", 13, { Size = UDim2.new(1, 0, 0, 24) })
 	local slotLbl = Lbl(homeCard, "", 12, { Size = UDim2.new(1, 0, 0, 20) }, true)
+	local profitLbl = Lbl(homeCard, "", 12, { Size = UDim2.new(1, 0, 0, 20) }, true)
 
 	local actRow = New("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 }, homeCard)
 	New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8) }, actRow)
@@ -2554,7 +2932,7 @@ local function BuildUI()
 		SaveSellerNow(true)
 	end)
 
-	Btn(autoRow, "📡 Переезд Plaza (5+/4+)", { Size = UDim2.fromOffset(175, 28), BackgroundColor3 = Theme.blue }, function()
+	Btn(autoRow, "📡 Переезд Plaza", { Size = UDim2.fromOffset(175, 28), BackgroundColor3 = Theme.blue }, function()
 		task.spawn(function() TeleportToSuitablePlaza("Ручной переход в полузабитую Plaza") end)
 	end)
 
@@ -2754,11 +3132,11 @@ local function BuildUI()
 	MarketUI:RefreshSearch()
 	RebuildSellList()
 
-	-- ТРЕЙДЫ
-	local uidStatusLbl = Lbl(pTrade, "Вставь числовой UserId и нажми «+ Добавить UserId»", 11, { Position = UDim2.fromOffset(0, 32), Size = UDim2.new(1, 0, 0, 18) }, true)
+	-- ТРЕЙДЫ, ВЫПЛАТЫ ГЕМОВ И WEBHOOK
+	local uidStatusLbl = Lbl(pTrade, "Доверенные ID, порог выплаты гемов (по умолч. 200m), снайперы 1/2 и Discord Webhook", 11, { Position = UDim2.fromOffset(0, 32), Size = UDim2.new(1, 0, 0, 18) }, true)
 	local uidBox = Box(pTrade, "", {
 		Size = UDim2.new(0.54, -6, 0, 28),
-		PlaceholderText = "Введи UserId (например 123456789)...",
+		PlaceholderText = "Введи UserId снайпера...",
 		ClearTextOnFocus = false,
 		TextEditable = true,
 	})
@@ -2784,8 +3162,64 @@ local function BuildUI()
 		end
 	end)
 
+	-- Строка 1 настроек: порог гемов + тумблер 1 / 2 снайпера
+	Lbl(pTrade, "Порог передачи гемов:", 12, { Position = UDim2.fromOffset(0, 54), Size = UDim2.fromOffset(155, 26) })
+	local payoutThreshBox = Box(pTrade, Suffix(SellerState.gemPayoutThreshold or DEFAULT_GEM_PAYOUT_THRESHOLD), {
+		Size = UDim2.fromOffset(92, 26), Position = UDim2.fromOffset(158, 54), PlaceholderText = "200m"
+	})
+	Btn(pTrade, "OK", {
+		Size = UDim2.fromOffset(42, 26), Position = UDim2.fromOffset(255, 54), BackgroundColor3 = Theme.accent
+	}, function()
+		local parsedVal = ParsePrice(payoutThreshBox.Text)
+		if parsedVal and parsedVal > 0 then
+			SellerState.gemPayoutThreshold = parsedVal
+			payoutThreshBox.Text = Suffix(parsedVal)
+			SaveSellerNow(true)
+			SyncSellerBridge()
+			uidStatusLbl.Text = "Порог передачи гемов: " .. Suffix(parsedVal) .. " (" .. tostring(parsedVal) .. ")"
+		else
+			uidStatusLbl.Text = "Введи число или суффикс (например 200m или 200000000)"
+		end
+	end)
+
+	Btn(pTrade, "Снайперов: " .. tostring(SellerState.sniperCount or 1), {
+		Size = UDim2.fromOffset(135, 26), Position = UDim2.fromOffset(305, 54),
+		BackgroundColor3 = (SellerState.sniperCount == 2) and Theme.orange or Theme.blue
+	}, function(b)
+		SellerState.sniperCount = (SellerState.sniperCount == 2) and 1 or 2
+		b.Text = "Снайперов: " .. tostring(SellerState.sniperCount)
+		b.BackgroundColor3 = (SellerState.sniperCount == 2) and Theme.orange or Theme.blue
+		SaveSellerNow(true)
+		SyncSellerBridge()
+		uidStatusLbl.Text = (SellerState.sniperCount == 2) and "Режим 2 снайперов: делю прибыль 50/50" or "Режим 1 снайпера: отдаю всю сумму"
+	end)
+
+	Btn(pTrade, "Ошибки в DS: " .. (SellerState.notifyErrors ~= false and "ON" or "OFF"), {
+		Size = UDim2.fromOffset(135, 26), Position = UDim2.fromOffset(448, 54),
+		BackgroundColor3 = (SellerState.notifyErrors ~= false) and Theme.accent or Theme.card2
+	}, function(b)
+		SellerState.notifyErrors = not (SellerState.notifyErrors ~= false)
+		b.Text = "Ошибки в DS: " .. (SellerState.notifyErrors and "ON" or "OFF")
+		b.BackgroundColor3 = SellerState.notifyErrors and Theme.accent or Theme.card2
+		SaveSellerNow(true)
+	end)
+
+	-- Строка 2 настроек: Discord Webhook URL
+	local webhookBox = Box(pTrade, SellerState.webhookUrl or "", {
+		Size = UDim2.new(1, -120, 0, 26), Position = UDim2.fromOffset(0, 86),
+		PlaceholderText = "Вставь Discord Webhook URL (https://discord.com/api/webhooks/...)"
+	})
+	Btn(pTrade, "Сохранить DS", {
+		Size = UDim2.fromOffset(112, 26), Position = UDim2.new(1, -112, 0, 86), BackgroundColor3 = Theme.blue
+	}, function()
+		SellerState.webhookUrl = tostring(webhookBox.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		SaveSellerNow(true)
+		uidStatusLbl.Text = (SellerState.webhookUrl ~= "") and "Discord Webhook сохранён" or "Discord Webhook очищен"
+	end)
+
+	-- Строка 3 настроек: автопродажа с трейда и % RAP
 	Btn(pTrade, "Автопродажа с трейда: " .. (SellerState.autoSellFromTrade and "ON" or "OFF"), {
-		Size = UDim2.fromOffset(220, 26), Position = UDim2.fromOffset(0, 54),
+		Size = UDim2.fromOffset(215, 26), Position = UDim2.fromOffset(0, 118),
 		BackgroundColor3 = SellerState.autoSellFromTrade and Theme.accent or Theme.card2
 	}, function(b)
 		SellerState.autoSellFromTrade = not SellerState.autoSellFromTrade
@@ -2795,13 +3229,10 @@ local function BuildUI()
 	end)
 
 	local tradePctBox = Box(pTrade, SellerState.tradeRapPercent or "105%", {
-		Size = UDim2.fromOffset(74, 26), Position = UDim2.fromOffset(228, 54),
-		PlaceholderText = "% RAP"
+		Size = UDim2.fromOffset(70, 26), Position = UDim2.fromOffset(222, 118), PlaceholderText = "% RAP"
 	})
-
 	Btn(pTrade, "OK", {
-		Size = UDim2.fromOffset(44, 26), Position = UDim2.fromOffset(308, 54),
-		BackgroundColor3 = Theme.accent
+		Size = UDim2.fromOffset(42, 26), Position = UDim2.fromOffset(298, 118), BackgroundColor3 = Theme.accent
 	}, function()
 		local _, fPct = ParseRapPercent(tradePctBox.Text)
 		if fPct then
@@ -2816,23 +3247,21 @@ local function BuildUI()
 			SaveSellerNow(true)
 			pcall(RebuildSellList)
 			uidStatusLbl.Text = "Процент с трейда сохранён: " .. fPct
-		else
-			uidStatusLbl.Text = "Неверный % RAP (пример: 110% или +10%)"
 		end
 	end)
 
-	Btn(pTrade, "Автоприём друзей: " .. (SellerState.acceptFriends and "ON" or "OFF"), {
-		Size = UDim2.fromOffset(190, 26), Position = UDim2.fromOffset(360, 54),
+	Btn(pTrade, "Друзья: " .. (SellerState.acceptFriends and "ON" or "OFF"), {
+		Size = UDim2.fromOffset(125, 26), Position = UDim2.fromOffset(348, 118),
 		BackgroundColor3 = SellerState.acceptFriends and Theme.accent or Theme.card2
 	}, function(b)
 		SellerState.acceptFriends = not SellerState.acceptFriends
-		b.Text = "Автоприём друзей: " .. (SellerState.acceptFriends and "ON" or "OFF")
+		b.Text = "Друзья: " .. (SellerState.acceptFriends and "ON" or "OFF")
 		b.BackgroundColor3 = SellerState.acceptFriends and Theme.accent or Theme.card2
 		SaveSellerNow(true)
 	end)
 
 	local trustScroll = New("ScrollingFrame", {
-		Position = UDim2.fromOffset(0, 86), Size = UDim2.new(1, 0, 1, -86),
+		Position = UDim2.fromOffset(0, 150), Size = UDim2.new(1, 0, 1, -150),
 		BackgroundTransparency = 1, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
 	}, pTrade)
 	New("UIListLayout", { Padding = UDim.new(0, 4) }, trustScroll)
@@ -2889,12 +3318,20 @@ local function BuildUI()
 			if not Alive or not gui.Parent then return end
 			stLbl.Text = StatusLine
 			local s = SellerState.stats
-			statLbl.Text = string.format("Трейдов принято: %d  |  Выставлено: %d  |  Перевыставлено: %d  |  Переездов: %d",
-				s.tradedIn or 0, s.listed or 0, s.relisted or 0, s.relocated or 0)
-			slotLbl.Text = string.format("Мир: %s | Игроков: %d/%d | Свободно слотов: %d (цель: %d+ онлайн / %d+ слота)",
+			statLbl.Text = string.format("Продаж: %d  |  Трейдов: %d  |  Выставлено: %d  |  Переездов: %d",
+				s.soldCount or 0, s.tradedIn or 0, s.listed or 0, s.relocated or 0)
+			slotLbl.Text = string.format("Мир: %s | Игроков: %d/%d | Свободно слотов: %d | Баланс: %s",
 				game.PlaceId == PLAZA_PLACE_ID and "Trading Plaza" or tostring(game.PlaceId),
 				EstimateCurrentPlayerCount(), GetServerMaxPlayers(), EstimateCurrentFreeSlots(),
-				SellerState.minOnlinePlayers or MIN_ONLINE_PLAYERS, SellerState.minFreeSlots or MIN_FREE_SLOTS_TARGET)
+				Suffix(GetCurrentDiamondsBalance()))
+			local hopLeft = PendingPostTradeHopAt and math.max(0, math.floor(PendingPostTradeHopAt - os.clock())) or 0
+			local periodicLeft = math.max(0, math.floor(PERIODIC_HOP_SECONDS - (os.clock() - LastPeriodicHopAt)))
+			profitLbl.Text = string.format("Прибыль к выплате: %s / %s (снайперов: %d) | Рехоп после трейда: %s | До 30м рехопа: %ds",
+				Suffix(SellerState.accumulatedGemsProfit or 0),
+				Suffix(SellerState.gemPayoutThreshold or DEFAULT_GEM_PAYOUT_THRESHOLD),
+				SellerState.sniperCount or 1,
+				PendingPostTradeHopAt and (tostring(hopLeft) .. "s") or "нет",
+				periodicLeft)
 		end)
 	end
 
@@ -2902,9 +3339,19 @@ local function BuildUI()
 	RefreshUI()
 end
 
+Track(GuiService.ErrorMessageChanged:Connect(function(msg)
+	if Alive and msg and msg ~= "" then
+		PushLog("ROBLOX-ERR", tostring(msg))
+		SendErrorDiscordWebhook("GuiService.ErrorMessage", tostring(msg))
+	end
+))
+
 task.spawn(function()
 	local ok, err = pcall(BuildUI)
-	if not ok then swarn("UI error:", tostring(err)) end
+	if not ok then
+		swarn("UI error:", tostring(err))
+		SendErrorDiscordWebhook("BuildUI", tostring(err))
+	end
 end)
 
 task.spawn(function()
