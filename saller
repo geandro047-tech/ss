@@ -1,15 +1,15 @@
 -- ============================================================================
 -- НАСТРОЙКИ В САМОМ ВЕРХУ (ВСТАВЬ СЮДА СВОЙ DISCORD WEBHOOK)
 -- ============================================================================
-local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH" -- Вставь ссылку вида "https://discord.com/api/webhooks/..."
+local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH"
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.5 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
+-- PS99 BOOTH SELLER v4.6 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.5 Seller Full"
+local SCRIPT_VERSION = "v4.6 Seller Full"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
-local SCAN_INTERVAL = 1.8
+local SCAN_INTERVAL = 2.0
 local MAX_SELLER_LOG = 200
 local MIN_FREE_SLOTS_TARGET = 4
 local MIN_ONLINE_PLAYERS = 5
@@ -164,6 +164,7 @@ local LastPeriodicHopAt = os.clock()
 local PendingPostTradeHopAt = nil
 local JustTradedItemKeys = {}
 local RateLimitUntil = 0
+local BoothFullUntil = 0
 
 local function Track(conn)
 	if conn and type(conn.Disconnect) == "function" then
@@ -330,6 +331,7 @@ local function ParsePrice(s)
 	return math.floor(val), clean
 end
 
+-- Поддерживает проценты до 100000% (например 105%, 10500%, +50%, -10%)
 local function ParseRapPercent(s)
 	local raw = tostring(s or ""):gsub("%s", "")
 	if raw == "" then return nil, "" end
@@ -340,7 +342,7 @@ local function ParseRapPercent(s)
 	local pct = num
 	if signChar == "+" then pct = 100 + num
 	elseif signChar == "-" then pct = math.max(0, 100 - num) end
-	if pct < 0 or pct > 1000 then return nil, nil end
+	if pct < 0 or pct > 100000 then return nil, nil end
 	local fmt = (pct % 1 == 0 and ("%d%%"):format(pct)) or (tostring(pct) .. "%")
 	return pct, fmt
 end
@@ -599,7 +601,7 @@ local function PushLog(kind, text)
 end
 
 -- ============================================================================
--- ВЕБХУК DISCORD (ЧИСТЫЕ УВЕДЫ О ПРОДАЖАХ С КАРТИНКОЙ ПРЕДМЕТА)
+-- ВЕБХУК DISCORD
 -- ============================================================================
 local activeStacks = {}
 local MarketSync = {
@@ -712,13 +714,12 @@ local function AllowItemForSale(itemName, rawCategory, fromTrade)
 	if key == "" then return false end
 	local cat = NormalizeCategory(rawCategory, cleanName)
 	local catCfg = SellerState.categories[cat]
-	local defaultPct = (fromTrade and SellerState.tradeRapPercent) or (catCfg and catCfg.rapPercent) or "105%"
+	local defaultPct = (catCfg and catCfg.rapPercent) or (fromTrade and SellerState.tradeRapPercent) or "105%"
 	if SellerState.items[key] then
 		if fromTrade then
 			SellerState.items[key].fromTrade = true
 			if SellerState.autoSellFromTrade then
 				SellerState.items[key].enabled = true
-				SellerState.items[key].rapPercent = SellerState.tradeRapPercent or SellerState.items[key].rapPercent
 			end
 		end
 		return false
@@ -759,7 +760,7 @@ local function RemoveTrustedUserId(uidStr)
 end
 
 -- ============================================================================
--- МОСТ ДЛЯ СВЯЗКИ SELLER + SNIPER И ПЕРЕДАЧА ГЕМОВ (НЕ ТРОГАЕМ)
+-- МОСТ ДЛЯ СВЯЗКИ SELLER + SNIPER И ПЕРЕДАЧА ГЕМОВ
 -- ============================================================================
 local PendingPayoutsQueue = {}
 
@@ -1561,29 +1562,22 @@ local function GetLiveRap(itemName, category, itemData)
 	return 0
 end
 
+-- Исправлено: приоритет % категории/предмета при изменении процента в общем каталоге
 local function ResolveSellRule(itemName, rawCategory, itemData)
 	local cat = NormalizeCategory(rawCategory, itemName)
 	local catCfg = SellerState.categories[cat]
 	local key = NormalizeName(itemName)
 	local itemCfg = SellerState.items[key]
 
-	if itemCfg and itemCfg.fromTrade == true and SellerState.autoSellFromTrade == true then
-		if itemCfg.enabled == false then return nil, cat end
-		local pctStr = (itemCfg.rapPercent ~= "" and itemCfg.rapPercent) or SellerState.tradeRapPercent or "105%"
-		local manualStr = itemCfg.manualPrice or ""
-		return {
-			category = cat,
-			manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
-			rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
-		}, cat
-	end
-
 	if catCfg and catCfg.enabled == false then return nil, cat end
 
 	if itemCfg then
 		if itemCfg.enabled == false then return nil, cat end
 		local manualStr = (itemCfg.manualPrice ~= "" and itemCfg.manualPrice) or (catCfg and catCfg.manualPrice) or ""
-		local pctStr = (itemCfg.rapPercent ~= "" and itemCfg.rapPercent) or (catCfg and catCfg.rapPercent) or "105%"
+		local pctStr = (catCfg and catCfg.rapPercent ~= "" and catCfg.rapPercent)
+			or (itemCfg.rapPercent ~= "" and itemCfg.rapPercent)
+			or (itemCfg.fromTrade and SellerState.tradeRapPercent)
+			or "105%"
 		return {
 			category = cat,
 			manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
@@ -1605,6 +1599,16 @@ local function ResolveSellRule(itemName, rawCategory, itemData)
 		end
 	end
 
+	if catCfg then
+		local manualStr = catCfg.manualPrice or ""
+		local pctStr = (catCfg.rapPercent ~= "" and catCfg.rapPercent) or "105%"
+		return {
+			category = cat,
+			manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
+			rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
+		}, cat
+	end
+
 	return nil, cat
 end
 
@@ -1622,12 +1626,14 @@ end
 local function LockPriceForItem(itemName, category, itemData, forceRecompute)
 	local key = NormalizeName(itemName)
 	if key == "" then return nil, 0, "Misc" end
+	local rule, cat = ResolveSellRule(itemName, category, itemData)
+	local targetPct = rule and rule.rapPercent or 105
 	local existing = SellerState.lockedPrices[key]
-	if existing and tonumber(existing.price) and tonumber(existing.price) > 0 and not forceRecompute then
-		return existing.price, existing.rap or 0, NormalizeCategory(category, itemName)
+	if existing and tonumber(existing.price) and tonumber(existing.price) > 0 and not forceRecompute and tonumber(existing.pct) == tonumber(targetPct) then
+		return existing.price, existing.rap or 0, cat
 	end
 
-	local price, rap, cat, pct = ComputeFreshPrice(itemName, category, itemData)
+	local price, rap, _, pct = ComputeFreshPrice(itemName, cat, itemData)
 	if price and price > 0 then
 		SellerState.lockedPrices[key] = {
 			price = price,
@@ -1650,11 +1656,11 @@ local function ComputeListingPrice(itemName, category, itemData)
 
 	local key = NormalizeName(itemName)
 	local locked = SellerState.lockedPrices[key]
-	if locked and tonumber(locked.price) and tonumber(locked.price) > 0 then
+	if locked and tonumber(locked.price) and tonumber(locked.price) > 0 and tonumber(locked.pct) == tonumber(rule.rapPercent) then
 		return locked.price, locked.rap or 0, cat
 	end
 
-	local price, rap = LockPriceForItem(itemName, cat, itemData, false)
+	local price, rap = LockPriceForItem(itemName, cat, itemData, true)
 	return price, rap, cat
 end
 
@@ -2315,6 +2321,7 @@ end
 -- ОТСЛЕЖИВАНИЕ ПРОДАЖ + СНЯТИЕ/ПЕРЕВЫСТАВЛЕНИЕ ЛОТОВ + РУЧНОЕ ОБНОВЛЕНИЕ RAP
 -- ============================================================================
 local failedSkipCooldowns = {}
+local failedRemoveUids = {}
 local LastObservedGemBalance = GetCurrentDiamondsBalance()
 
 SellerState.pendingPrices = SellerState.pendingPrices or {}
@@ -2373,11 +2380,12 @@ local function ClearWaitingForPrice(itemName)
 	end
 end
 
--- Строго по логу хука: Booths_RemoveListing:InvokeServer(tostring(uid))
 local function RemoveSingleListingUid(uid)
 	if uid == nil then return false end
 	local sUid = tostring(uid)
-	if sUid == "" then return false end
+	if sUid == "" or (failedRemoveUids[sUid] and os.clock() < failedRemoveUids[sUid]) then
+		return false
+	end
 	if os.clock() < RateLimitUntil then
 		task.wait(math.min(2.5, RateLimitUntil - os.clock()))
 	end
@@ -2387,8 +2395,10 @@ local function RemoveSingleListingUid(uid)
 		end)
 		task.wait(0.8)
 		if ok and res ~= false then
+			failedRemoveUids[sUid] = nil
 			return true
 		end
+		failedRemoveUids[sUid] = os.clock() + 30
 	end
 	return false
 end
@@ -2422,9 +2432,11 @@ local function RemoveStackListing(prev, st)
 	return removedAny
 end
 
--- Строго по логу хука: Booths_CreateListing:InvokeServer(tostring(uid), price, amount)
 local function InvokeCreateListing(uid, price, amount)
 	if not uid or not price or price <= 0 then return nil, nil end
+	if os.clock() < BoothFullUntil then
+		return nil, "You've reached the max amount of listings!"
+	end
 	local sUid = tostring(uid)
 	local nPrice = math.floor(tonumber(price) or 0)
 	local nAmt = math.max(1, math.floor(tonumber(amount) or 1))
@@ -2445,6 +2457,8 @@ local function InvokeCreateListing(uid, price, amount)
 		local errMsg = tostring(r2 or r1 or "")
 		if errMsg:lower():find("too fast", 1, true) then
 			RateLimitUntil = os.clock() + 2.5
+		elseif errMsg:lower():find("max amount of listings", 1, true) then
+			BoothFullUntil = os.clock() + 60
 		end
 		return nil, errMsg
 	end
@@ -2452,6 +2466,7 @@ local function InvokeCreateListing(uid, price, amount)
 end
 
 local function FreeOneBoothSlotForNewItem(protectKey)
+	if os.clock() < BoothFullUntil then return false end
 	for k, entry in pairs(activeStacks) do
 		if k ~= protectKey and type(entry) == "table" then
 			local isFresh = JustTradedItemKeys[NormalizeName(entry.name)] == true
@@ -2567,6 +2582,10 @@ local function ClearDuplicateStackEntries(targetKey, st)
 end
 
 local function TryCreateStackListing(st, sellPrice)
+	if os.clock() < BoothFullUntil then
+		return nil, 0, nil, 0, "You've reached the max amount of listings!", true
+	end
+
 	local candidateUids = {}
 	local seen = {}
 	for _, u in ipairs(st.uids or {}) do
@@ -2584,6 +2603,11 @@ local function TryCreateStackListing(st, sellPrice)
 	local maxListingsHit = false
 
 	for _, uid in ipairs(candidateUids) do
+		if os.clock() < BoothFullUntil then
+			maxListingsHit = true
+			lastReason = "You've reached the max amount of listings!"
+			break
+		end
 		local created, reason = InvokeCreateListing(uid, sellPrice, st.totalAmount)
 		if created then
 			return uid, st.totalAmount, created, #candidateUids, "", false
@@ -2598,11 +2622,17 @@ local function TryCreateStackListing(st, sellPrice)
 				end
 				lastReason = tostring(reason or "")
 			end
+			break
 		end
 	end
 
 	if not maxListingsHit and st.totalAmount > 1 then
 		for _, uid in ipairs(candidateUids) do
+			if os.clock() < BoothFullUntil then
+				maxListingsHit = true
+				lastReason = "You've reached the max amount of listings!"
+				break
+			end
 			local createdOne, reasonOne = InvokeCreateListing(uid, sellPrice, 1)
 			if createdOne then
 				return uid, 1, createdOne, #candidateUids, "", false
@@ -2628,6 +2658,7 @@ local function ManualRefreshRapAndRelist()
 		local relistedCount = 0
 
 		for sKey, prev in pairs(activeStacks) do
+			if os.clock() < BoothFullUntil then break end
 			local st = stacks[sKey]
 			if st then
 				local freshPrice, freshRap, cat = LockPriceForItem(st.name, st.category, st.sampleData, true)
@@ -2687,10 +2718,18 @@ ProcessSellingCycle = function()
 		DetectSoldListings(stacks)
 		PrepareGemPayoutQueueIfNeeded()
 
+		if os.clock() < BoothFullUntil then
+			SetStatus(string.format("Стенд заполнен (пауза %ds) | Свободно слотов: %d/%d",
+				math.ceil(BoothFullUntil - os.clock()), EstimateCurrentFreeSlots(), GetServerMaxPlayers()))
+			return
+		end
+
 		local handledAny = false
 
 		for sKey, st in pairs(stacks) do
 			if not Alive or SellerState.paused or TradeBusy or IsTradeGuiVisible() then break end
+			if os.clock() < BoothFullUntil then break end
+
 			local normNameKey = NormalizeName(st.name)
 			local isFreshFromTrade = JustTradedItemKeys[normNameKey] == true
 			local rule, cat = ResolveSellRule(st.name, st.category, st.sampleData)
@@ -2701,11 +2740,12 @@ ProcessSellingCycle = function()
 				local prev = activeStacks[sKey]
 				local targetAmt = st.totalAmount
 				local prevAmt = prev and (tonumber(prev.amount) or 1) or 0
+				local priceChanged = prev and (tonumber(prev.price) ~= tonumber(sellPrice))
 				local uidChanged = prev and (tostring(prev.uid) ~= tostring(st.firstUid))
 
-				if prev and st.allowRelist and (prevAmt < targetAmt or uidChanged) then
+				if prev and st.allowRelist and (prevAmt < targetAmt or priceChanged or uidChanged) then
 					local cdUntil = failedSkipCooldowns[sKey] or 0
-					if isFreshFromTrade or os.clock() >= cdUntil then
+					if isFreshFromTrade or priceChanged or os.clock() >= cdUntil then
 						handledAny = true
 						ClearDuplicateStackEntries(sKey, st)
 						RemoveStackListing(prev, nil)
@@ -2726,7 +2766,7 @@ ProcessSellingCycle = function()
 							PushLog("RELIST", string.format("%s: снят -> выставлен x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
 							task.wait(0.6)
 						else
-							failedSkipCooldowns[sKey] = os.clock() + (isMaxLimit and 45 or 25)
+							failedSkipCooldowns[sKey] = os.clock() + (isMaxLimit and 60 or 30)
 							PushLog("RELIST-FAIL", string.format("Не удалось перестакать %s (amt=%d, uids=%d, %s)", st.name, targetAmt, triedCount or 0, tostring(failReason or "")))
 						end
 					end
@@ -2751,7 +2791,7 @@ ProcessSellingCycle = function()
 							PushLog("LIST", string.format("%s x%d за %s (RAP %s)", st.name, usedAmt, Suffix(sellPrice), Suffix(rap)))
 							task.wait(0.6)
 						else
-							failedSkipCooldowns[sKey] = os.clock() + (isMaxLimit and 45 or 25)
+							failedSkipCooldowns[sKey] = os.clock() + (isMaxLimit and 60 or 30)
 							PushLog("LIST-SKIP", string.format("Не удалось выставить %s (uid=%s, amt=%d, price=%s, %s)", st.name, tostring(st.firstUid), targetAmt, Suffix(sellPrice), tostring(failReason or "")))
 						end
 					end
@@ -2930,10 +2970,14 @@ local function BuildUI()
 	end)
 
 	Btn(actRow, "↻ Выставить сейчас", { Size = UDim2.fromOffset(150, 28), BackgroundColor3 = Theme.accent }, function()
+		BoothFullUntil = 0
+		ClearTable(failedSkipCooldowns)
 		task.spawn(ProcessSellingCycle)
 	end)
 
 	Btn(actRow, "↻ Обн. RAP и перевыставить", { Size = UDim2.fromOffset(195, 28), BackgroundColor3 = Theme.orange }, function()
+		BoothFullUntil = 0
+		ClearTable(failedSkipCooldowns)
 		task.spawn(ManualRefreshRapAndRelist)
 	end)
 
@@ -2978,19 +3022,35 @@ local function BuildUI()
 		Lbl(row, cat, 13, { Position = UDim2.fromOffset(10, 0), Size = UDim2.fromOffset(95, 32) })
 
 		local mpBox = Box(row, cState.manualPrice, { Size = UDim2.fromOffset(82, 24), Position = UDim2.fromOffset(108, 4), PlaceholderText = "Прайс кат." })
-		local pctBox = Box(row, cState.rapPercent, { Size = UDim2.fromOffset(68, 24), Position = UDim2.fromOffset(196, 4), PlaceholderText = "% RAP" })
+		local pctBox = Box(row, cState.rapPercent, { Size = UDim2.fromOffset(74, 24), Position = UDim2.fromOffset(196, 4), PlaceholderText = "% RAP" })
 
-		Btn(row, "OK", { Size = UDim2.fromOffset(38, 24), Position = UDim2.fromOffset(270, 4), BackgroundColor3 = Theme.accent }, function()
+		Btn(row, "OK", { Size = UDim2.fromOffset(38, 24), Position = UDim2.fromOffset(276, 4), BackgroundColor3 = Theme.accent }, function()
 			if mpBox.Text:gsub("%s", "") == "" then cState.manualPrice = ""
 			else local _, cMp = ParsePrice(mpBox.Text); if cMp then cState.manualPrice = cMp; mpBox.Text = cMp end end
 			local _, fPct = ParseRapPercent(pctBox.Text)
-			if fPct then cState.rapPercent = fPct; pctBox.Text = fPct end
+			if fPct then
+				cState.rapPercent = fPct
+				pctBox.Text = fPct
+				for itemKey, itemCfg in pairs(SellerState.items) do
+					if NormalizeCategory(itemCfg.category, itemCfg.name) == cat then
+						itemCfg.rapPercent = fPct
+						SellerState.lockedPrices[itemKey] = nil
+					end
+				end
+				for lockKey in pairs(SellerState.lockedPrices) do
+					if lockKey:find(cat:lower() .. "::", 1, true) then
+						SellerState.lockedPrices[lockKey] = nil
+					end
+				end
+				PushLog("CAT-PCT", string.format("%s: установлен процент %s", cat, fPct))
+			end
 			SaveSellerNow(true)
+			pcall(RebuildSellList)
 		end)
 
 		if cat == "Pet" then
 			Btn(row, cState.autoSubrules and "Подр: ON" or "Подр: OFF", {
-				Size = UDim2.fromOffset(86, 24), Position = UDim2.fromOffset(314, 4),
+				Size = UDim2.fromOffset(86, 24), Position = UDim2.fromOffset(320, 4),
 				BackgroundColor3 = cState.autoSubrules and Theme.blue or Theme.card2
 			}, function(b)
 				cState.autoSubrules = not cState.autoSubrules
@@ -3018,8 +3078,8 @@ local function BuildUI()
 		Round(sRow, 7)
 		Lbl(sRow, "  • " .. subName, 12, { Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(175, 30) })
 		local sMp = Box(sRow, sCfg.manualPrice, { Size = UDim2.fromOffset(80, 22), Position = UDim2.fromOffset(188, 4), PlaceholderText = "Прайс" })
-		local sPct = Box(sRow, sCfg.rapPercent, { Size = UDim2.fromOffset(66, 22), Position = UDim2.fromOffset(274, 4), PlaceholderText = "% RAP" })
-		Btn(sRow, "OK", { Size = UDim2.fromOffset(38, 22), Position = UDim2.fromOffset(346, 4), BackgroundColor3 = Theme.accent }, function()
+		local sPct = Box(sRow, sCfg.rapPercent, { Size = UDim2.fromOffset(72, 22), Position = UDim2.fromOffset(274, 4), PlaceholderText = "% RAP" })
+		Btn(sRow, "OK", { Size = UDim2.fromOffset(38, 22), Position = UDim2.fromOffset(352, 4), BackgroundColor3 = Theme.accent }, function()
 			if sMp.Text:gsub("%s", "") == "" then sCfg.manualPrice = ""
 			else local _, cMp = ParsePrice(sMp.Text); if cMp then sCfg.manualPrice = cMp; sMp.Text = cMp end end
 			local _, fPct = ParseRapPercent(sPct.Text)
@@ -3074,8 +3134,8 @@ local function BuildUI()
 			local statusTxt = (item.enabled == false) and "ИСКЛЮЧЁН" or ((item.manualPrice ~= "" and ("Прайс: " .. item.manualPrice)) or ("RAP: " .. tostring(item.rapPercent) .. lockedTxt))
 			Lbl(row, string.format("%s%s [%s] | %s", tag, item.name, item.category, statusTxt), 11, { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -320, 1, 0) })
 			local eMp = Box(row, item.manualPrice, { Size = UDim2.fromOffset(66, 22), Position = UDim2.new(1, -310, 0, 4), PlaceholderText = "Прайс" })
-			local ePct = Box(row, item.rapPercent, { Size = UDim2.fromOffset(50, 22), Position = UDim2.new(1, -240, 0, 4), PlaceholderText = "%RAP" })
-			Btn(row, "✓", { Size = UDim2.fromOffset(24, 22), Position = UDim2.new(1, -186, 0, 4), BackgroundColor3 = Theme.accent }, function()
+			local ePct = Box(row, item.rapPercent, { Size = UDim2.fromOffset(56, 22), Position = UDim2.new(1, -240, 0, 4), PlaceholderText = "%RAP" })
+			Btn(row, "✓", { Size = UDim2.fromOffset(24, 22), Position = UDim2.new(1, -182, 0, 4), BackgroundColor3 = Theme.accent }, function()
 				if eMp.Text:gsub("%s", "") == "" then item.manualPrice = ""
 				else local _, cMp = ParsePrice(eMp.Text); if cMp then item.manualPrice = cMp; eMp.Text = cMp end end
 				local _, fPct = ParseRapPercent(ePct.Text)
@@ -3084,7 +3144,7 @@ local function BuildUI()
 				SaveSellerNow(true); RebuildSellList()
 			end)
 			Btn(row, item.enabled ~= false and "ON" or "ИСКЛ.", {
-				Size = UDim2.fromOffset(54, 22), Position = UDim2.new(1, -158, 0, 4),
+				Size = UDim2.fromOffset(54, 22), Position = UDim2.new(1, -154, 0, 4),
 				BackgroundColor3 = item.enabled ~= false and Theme.accent or Theme.orange
 			}, function(b)
 				item.enabled = not (item.enabled ~= false)
@@ -3092,7 +3152,7 @@ local function BuildUI()
 				b.BackgroundColor3 = item.enabled ~= false and Theme.accent or Theme.orange
 				SaveSellerNow(true); RebuildSellList()
 			end)
-			Btn(row, "Убрать", { Size = UDim2.fromOffset(96, 22), Position = UDim2.new(1, -100, 0, 4), BackgroundColor3 = Theme.red }, function()
+			Btn(row, "Убрать", { Size = UDim2.fromOffset(96, 22), Position = UDim2.new(1, -96, 0, 4), BackgroundColor3 = Theme.red }, function()
 				SellerState.items[key] = nil; SaveSellerNow(true); RebuildSellList()
 			end)
 		end
@@ -3255,10 +3315,10 @@ local function BuildUI()
 	end)
 
 	local tradePctBox = Box(pTrade, SellerState.tradeRapPercent or "105%", {
-		Size = UDim2.fromOffset(70, 26), Position = UDim2.fromOffset(222, 118), PlaceholderText = "% RAP"
+		Size = UDim2.fromOffset(76, 26), Position = UDim2.fromOffset(222, 118), PlaceholderText = "% RAP"
 	})
 	Btn(pTrade, "OK", {
-		Size = UDim2.fromOffset(42, 26), Position = UDim2.fromOffset(298, 118), BackgroundColor3 = Theme.accent
+		Size = UDim2.fromOffset(42, 26), Position = UDim2.fromOffset(304, 118), BackgroundColor3 = Theme.accent
 	}, function()
 		local _, fPct = ParseRapPercent(tradePctBox.Text)
 		if fPct then
@@ -3277,7 +3337,7 @@ local function BuildUI()
 	end)
 
 	Btn(pTrade, "Друзья: " .. (SellerState.acceptFriends and "ON" or "OFF"), {
-		Size = UDim2.fromOffset(125, 26), Position = UDim2.fromOffset(348, 118),
+		Size = UDim2.fromOffset(125, 26), Position = UDim2.fromOffset(354, 118),
 		BackgroundColor3 = SellerState.acceptFriends and Theme.accent or Theme.card2
 	}, function(b)
 		SellerState.acceptFriends = not SellerState.acceptFriends
