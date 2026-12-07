@@ -4,9 +4,14 @@
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH"
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.8 FULL (STRICT LIST ONLY + 8m POST-TRADE HOP + WEBHOOK)
+-- PS99 BOOTH SELLER v4.9 FULL (STRICT LIST ONLY + 8m POST-TRADE HOP + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.8 Seller Strict"
+local SCRIPT_VERSION = "v4.9 Seller Account Bound"
+-- ACCOUNT BINDING: укажи UserId аккаунта, на котором должен работать Seller.
+-- 0 = безопасно отключить скрипт, пока UserId не задан.
+-- В Sniper нужно указать ДРУГОЙ UserId.
+local TARGET_USER_ID = 0 -- например: 987654321
+local ACCOUNT_ROLE_NAME = "SELLER"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 2.0
@@ -79,21 +84,76 @@ if not game:IsLoaded() then
 	end)
 end
 
+local env = SafeGetEnv()
+
+-- UserId-bound role guard. Lock keys are per UserId, so separate clients/accounts
+-- do not block each other even when the executor shares one environment table.
+local ROLE_LOCKS_KEY = "PS99_ACCOUNT_ROLE_LOCKS_V1"
+local function ClaimAccountRole()
+	local expectedUserId = tonumber(TARGET_USER_ID) or 0
+	local actualUserId = LocalPlayer and tonumber(LocalPlayer.UserId) or nil
+
+	if not actualUserId then
+		pcall(warn, "[SELLER] LocalPlayer is unavailable; script disabled.")
+		return nil
+	end
+	if expectedUserId <= 0 then
+		pcall(warn, "[SELLER] Set TARGET_USER_ID at the top of the file. Script is disabled by default.")
+		return nil
+	end
+	if actualUserId ~= expectedUserId then
+		pcall(print, string.format("[SELLER] Skip account %s; configured UserId is %s.", tostring(actualUserId), tostring(expectedUserId)))
+		return nil
+	end
+
+	-- Restart only the old Seller instance; never stop Sniper from here.
+	if type(env.SELLER_BOT_STOP) == "function" then
+		pcall(env.SELLER_BOT_STOP)
+	end
+
+	local locks = env[ROLE_LOCKS_KEY]
+	if type(locks) ~= "table" then locks = {} end
+	local key = tostring(actualUserId)
+	local previous = locks[key]
+
+	if type(previous) == "table" and previous.role ~= ACCOUNT_ROLE_NAME then
+		pcall(warn, string.format("[ACCOUNT ROLE] UserId %s is already owned by %s; Seller will not start.", key, tostring(previous.role)))
+		return nil
+	end
+	if type(previous) == "table" and type(previous.stop) == "function" then
+		pcall(previous.stop)
+		locks = env[ROLE_LOCKS_KEY]
+		if type(locks) ~= "table" then locks = {} end
+	end
+
+	local token = string.format("%s:%s:%.6f:%d", ACCOUNT_ROLE_NAME, key, os.clock(), math.random(100000, 999999))
+	local record = { role = ACCOUNT_ROLE_NAME, token = token, startedAt = os.time() }
+	locks[key] = record
+	env[ROLE_LOCKS_KEY] = locks
+	return locks, key, token, record
+end
+
+local RoleLocks, RoleLockKey, RoleLockToken, RoleLockRecord = ClaimAccountRole()
+if not RoleLocks then return end
+
+-- Only the bound Seller account reaches UI/loading setup.
 pcall(function()
 	if ReplicatedFirst and type(ReplicatedFirst.RemoveDefaultLoadingScreen) == "function" then
 		ReplicatedFirst:RemoveDefaultLoadingScreen()
 	end
 end)
 
-local env = SafeGetEnv()
-if type(env.SELLER_BOT_STOP) == "function" then
-	pcall(env.SELLER_BOT_STOP)
-end
-
 local function CaptureSellerSource()
-	if type(env.SELLER_BOT_SOURCE) == "string" and #env.SELLER_BOT_SOURCE > 100 then
+	-- Queue only this bound version. Do not accidentally re-inject a stale Seller build.
+	local sourceMarker = 'SCRIPT_VERSION = "v4.9 Seller Account Bound"'
+	local function IsCurrentSource(txt)
+		return type(txt) == "string" and #txt > 100 and txt:find(sourceMarker, 1, true) ~= nil
+	end
+
+	if IsCurrentSource(env.SELLER_BOT_SOURCE) then
 		return env.SELLER_BOT_SOURCE
 	end
+
 	if debug and type(debug.info) == "function" then
 		for level = 1, 6 do
 			local okS, src = pcall(debug.info, level, "s")
@@ -103,15 +163,33 @@ local function CaptureSellerSource()
 					local okEx, ex = pcall(isfile, clean)
 					if okEx and ex then
 						local okR, txt = pcall(readfile, clean)
-						if okR and type(txt) == "string" and #txt > 100 then
+						if okR and IsCurrentSource(txt) then
 							env.SELLER_BOT_SOURCE = txt
 							return txt
 						end
 					end
 				end
-				if #src > 250 and src:find("SELLER_BOT_STOP", 1, true) then
+				if IsCurrentSource(src) then
 					env.SELLER_BOT_SOURCE = src
 					return src
+				end
+			end
+		end
+	end
+
+	-- Fallback for executors that do not expose the current source via debug.info.
+	if type(isfile) == "function" and type(readfile) == "function" then
+		for _, path in ipairs({
+			"PS99_Seller_v4.9_Account_Bound.lua",
+			"saller (19)(1).txt",
+			"saller (19).txt",
+		}) do
+			local okEx, exists = pcall(isfile, path)
+			if okEx and exists then
+				local okRead, txt = pcall(readfile, path)
+				if okRead and IsCurrentSource(txt) then
+					env.SELLER_BOT_SOURCE = txt
+					return txt
 				end
 			end
 		end
@@ -186,8 +264,19 @@ local function StopScript()
 		pcall(function() GuiRoot:Destroy() end)
 		GuiRoot = nil
 	end
+
+	local locks = env[ROLE_LOCKS_KEY]
+	if type(locks) == "table" then
+		local current = locks[RoleLockKey]
+		if type(current) == "table" and current.token == RoleLockToken then
+			locks[RoleLockKey] = nil
+		end
+	end
 end
 env.SELLER_BOT_STOP = StopScript
+if type(RoleLockRecord) == "table" then
+	RoleLockRecord.stop = StopScript
+end
 
 local function swarn(...)
 	local parts = {}
