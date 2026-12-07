@@ -4,20 +4,21 @@
 local DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/1579308886425477311/RCbGyRJ5Ql2wUWJiF2zhGjKv2lhUJYojbQNyN9bUdTTY_D5iiVE7zX0vkK6KSwANIHiH"
 
 -- ============================================================================
--- PS99 BOOTH SELLER v4.6 FULL (SAFE EXECUTOR + GEM PAYOUT + WEBHOOK)
+-- PS99 BOOTH SELLER v4.7 FULL (STRICT LIST ONLY + 15m/5m SLOT HOP + WEBHOOK)
 -- ============================================================================
-local SCRIPT_VERSION = "v4.6 Seller Full"
+local SCRIPT_VERSION = "v4.7 Seller Strict"
 local PLAZA_PLACE_ID = 15502339080
 local PLAZA_MAX_PLAYERS = 50
 local SCAN_INTERVAL = 2.0
 local MAX_SELLER_LOG = 200
 local MIN_FREE_SLOTS_TARGET = 4
 local MIN_ONLINE_PLAYERS = 5
-local RELOCATE_BELOW_SLOTS = MIN_FREE_SLOTS_TARGET
 local TRADE_BATCH_BUYS = 20
 local TRADE_PROFIT_THRESHOLD = 10000000
 local TRADE_HOP_GRACE_SECONDS = 180
 
+local SLOT_CHECK_INTERVAL = 900      -- Проверка слотов раз в 15 минут
+local FULL_SERVER_RETRY_INTERVAL = 300 -- Повтор при забитых слотах / невозможности зайти снайперу раз в 5 минут
 local POST_TRADE_HOP_MIN = 180
 local POST_TRADE_HOP_MAX = 240
 local PERIODIC_HOP_SECONDS = 1800
@@ -160,6 +161,8 @@ local RebuildSellList = function() end
 local RefreshTrustedListUI = function() end
 local MarketUI = { Built = false, RefreshSearch = nil }
 
+local LastSlotCheckAt = os.clock()
+local NextSlotRetryAt = 0
 local LastPeriodicHopAt = os.clock()
 local PendingPostTradeHopAt = nil
 local JustTradedItemKeys = {}
@@ -331,7 +334,6 @@ local function ParsePrice(s)
 	return math.floor(val), clean
 end
 
--- Поддерживает проценты до 100000% (например 105%, 10500%, +50%, -10%)
 local function ParseRapPercent(s)
 	local raw = tostring(s or ""):gsub("%s", "")
 	if raw == "" then return nil, "" end
@@ -413,12 +415,13 @@ local function NormalizeCategory(raw, name)
 	return "Misc"
 end
 
+-- По умолчанию категории выключены, чтобы скрипт выставлял ТОЛЬКО добавленные в лист предметы
 local function DefaultSellerState()
 	local catDefaults = {}
 	for _, cat in ipairs(ALL_CATEGORIES) do
 		catDefaults[cat] = {
-			enabled = true,
-			autoSubrules = (cat == "Pet"),
+			enabled = false,
+			autoSubrules = false,
 			manualPrice = "",
 			rapPercent = "105%",
 		}
@@ -438,7 +441,6 @@ local function DefaultSellerState()
 		autoSellFromTrade = true,
 		tradeRapPercent = "105%",
 		minFreeSlots = MIN_FREE_SLOTS_TARGET,
-		relocateBelowSlots = RELOCATE_BELOW_SLOTS,
 		minOnlinePlayers = MIN_ONLINE_PLAYERS,
 		acceptFriends = true,
 		sniperCount = 1,
@@ -470,8 +472,7 @@ local function LoadSellerState()
 	if type(raw.autoOpenBooth) == "boolean" then d.autoOpenBooth = raw.autoOpenBooth end
 	if type(raw.autoSellFromTrade) == "boolean" then d.autoSellFromTrade = raw.autoSellFromTrade end
 	if type(raw.tradeRapPercent) == "string" and raw.tradeRapPercent ~= "" then d.tradeRapPercent = raw.tradeRapPercent end
-	if type(raw.minFreeSlots) == "number" then d.minFreeSlots = math.max(MIN_FREE_SLOTS_TARGET, math.floor(raw.minFreeSlots)) end
-	if type(raw.relocateBelowSlots) == "number" then d.relocateBelowSlots = math.max(1, math.floor(raw.relocateBelowSlots)) end
+	if type(raw.minFreeSlots) == "number" then d.minFreeSlots = math.max(1, math.floor(raw.minFreeSlots)) end
 	if type(raw.minOnlinePlayers) == "number" then d.minOnlinePlayers = math.max(1, math.floor(raw.minOnlinePlayers)) end
 	if type(raw.acceptFriends) == "boolean" then d.acceptFriends = raw.acceptFriends end
 	if tonumber(raw.sniperCount) then d.sniperCount = (tonumber(raw.sniperCount) >= 2) and 2 or 1 end
@@ -606,7 +607,7 @@ end
 local activeStacks = {}
 local MarketSync = {
 	PriceUrl = "https://ps99rap.com/api/items",
-	CachePath = "ps99_market_cache_shared_v46.json",
+	CachePath = "ps99_market_cache_shared_v47.json",
 	Items = {},
 	ByName = {},
 	LoadedOnce = false,
@@ -714,7 +715,7 @@ local function AllowItemForSale(itemName, rawCategory, fromTrade)
 	if key == "" then return false end
 	local cat = NormalizeCategory(rawCategory, cleanName)
 	local catCfg = SellerState.categories[cat]
-	local defaultPct = (catCfg and catCfg.rapPercent) or (fromTrade and SellerState.tradeRapPercent) or "105%"
+	local defaultPct = (fromTrade and SellerState.tradeRapPercent) or (catCfg and catCfg.rapPercent) or "105%"
 	if SellerState.items[key] then
 		if fromTrade then
 			SellerState.items[key].fromTrade = true
@@ -800,6 +801,9 @@ local function SyncSellerBridge()
 	bridge.sellerUpdatedAt = os.time()
 	bridge.minFreeSlots = SellerState.minFreeSlots or MIN_FREE_SLOTS_TARGET
 	bridge.minOnlinePlayers = SellerState.minOnlinePlayers or MIN_ONLINE_PLAYERS
+	bridge.slotCheckInterval = SLOT_CHECK_INTERVAL
+	bridge.fullServerRetryInterval = FULL_SERVER_RETRY_INTERVAL
+	bridge.nextSlotRetryAt = NextSlotRetryAt
 	bridge.batchBuys = TRADE_BATCH_BUYS
 	bridge.profitThreshold = TRADE_PROFIT_THRESHOLD
 	bridge.sniperCount = SellerState.sniperCount or 1
@@ -888,7 +892,7 @@ local function GetPendingPayoutForPartner(partnerUid)
 end
 
 -- ============================================================================
--- ПЕРЕХОД ИЗ ОСНОВНОГО МИРА В PLAZA + ПОЛУЗАБИТЫЕ СЕРВЕРА + ТАЙМЕРЫ РЕХОПА
+-- ПЕРЕХОД В PLAZA + ПРОВЕРКА СЛОТОВ РАЗ В 15 МИН + ПОВТОР РАЗ В 5 МИН
 -- ============================================================================
 local function HttpGetRaw(url)
 	local req = (syn and syn.request) or http_request or request or (http and http.request)
@@ -984,18 +988,23 @@ local function PickSemiFullServer(minFree, minOnline)
 	return nil
 end
 
-local function TeleportToSuitablePlaza(reason)
+local function TeleportToSuitablePlaza(reason, isFullRetry)
 	if Hopping or not Alive or not TeleportService then return false end
 	Hopping = true
 	PendingPostTradeHopAt = nil
 	LastPeriodicHopAt = os.clock()
+	LastSlotCheckAt = os.clock()
 	ClearTable(activeStacks)
-	SetStatus(reason or "Поиск полузабитой Trading Plaza...")
+	SetStatus(reason or "Поиск подходящей Trading Plaza...")
 	QueueSellerOnTeleport()
 
 	local target = PickSemiFullServer(SellerState.minFreeSlots, SellerState.minOnlinePlayers)
 	local lp = LocalPlayer or (Players and Players.LocalPlayer)
 	if target and lp then
+		if isFullRetry then
+			NextSlotRetryAt = os.clock() + FULL_SERVER_RETRY_INTERVAL
+		end
+		SyncSellerBridge()
 		SellerState.stats.relocated = (SellerState.stats.relocated or 0) + 1
 		PushLog("HOP", string.format("%s -> сервер (%d/%d игроков, %d свободных)", tostring(reason or "Переход в Plaza"), target.playing, target.maxPlayers, target.free))
 		local okTp, tpErr = pcall(function()
@@ -1007,7 +1016,9 @@ local function TeleportToSuitablePlaza(reason)
 				pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
 			else
 				Hopping = false
-				SetStatus("Не удалось перейти на выбранный сервер; повторю попытку")
+				NextSlotRetryAt = os.clock() + FULL_SERVER_RETRY_INTERVAL
+				SyncSellerBridge()
+				SetStatus("Не удалось сменить сервер; повтор через 5 мин")
 				return false
 			end
 		end
@@ -1015,8 +1026,10 @@ local function TeleportToSuitablePlaza(reason)
 		PushLog("HOP", "Первичный вход в Trading Plaza")
 		pcall(function() TeleportService:Teleport(PLAZA_PLACE_ID, lp) end)
 	else
-		PushLog("HOP-WAIT", "Подходящий сервер не найден")
-		SetStatus("Подходящий сервер пока не найден; повтор через 10с")
+		NextSlotRetryAt = os.clock() + FULL_SERVER_RETRY_INTERVAL
+		SyncSellerBridge()
+		PushLog("HOP-WAIT", "Сервер с нужными слотами не найден — повтор через 5 мин")
+		SetStatus("Нет свободных слотов; повтор через 5 мин")
 		task.delay(10, function()
 			Hopping = false
 			RequestUiRefresh(true)
@@ -1038,11 +1051,11 @@ local function CheckScheduledRehopTimers()
 
 	if PendingPostTradeHopAt and now >= PendingPostTradeHopAt then
 		PendingPostTradeHopAt = nil
-		return TeleportToSuitablePlaza("Плановый рехоп через 3–4 мин после трейда (сборка стаков)")
+		return TeleportToSuitablePlaza("Плановый рехоп через 3–4 мин после трейда (сборка стаков)", false)
 	end
 
 	if (now - LastPeriodicHopAt) >= PERIODIC_HOP_SECONDS then
-		return TeleportToSuitablePlaza("Плановый рехоп каждые 30 минут")
+		return TeleportToSuitablePlaza("Плановый рехоп каждые 30 минут", false)
 	end
 
 	return false
@@ -1053,7 +1066,7 @@ local function EnsureInValidPlazaServer()
 
 	if game.PlaceId ~= PLAZA_PLACE_ID then
 		if SellerState.autoJoinPlaza then
-			TeleportToSuitablePlaza("Основной мир PS99 -> автопереход в Trading Plaza")
+			TeleportToSuitablePlaza("Основной мир PS99 -> автопереход в Trading Plaza", false)
 		else
 			SetStatus("В основном мире PS99 (автопереход выключен)")
 		end
@@ -1069,36 +1082,37 @@ local function EnsureInValidPlazaServer()
 		return false
 	end
 
+	local now = os.clock()
 	local freeNow = EstimateCurrentFreeSlots()
-	local playerNow = EstimateCurrentPlayerCount()
 	local minBeforeMove = tonumber(SellerState.minFreeSlots) or MIN_FREE_SLOTS_TARGET
-	local minPlayers = tonumber(SellerState.minOnlinePlayers) or MIN_ONLINE_PLAYERS
 
-	if playerNow < minPlayers then
-		LowSlotsHoldUntil = 0
-		TeleportToSuitablePlaza(string.format("Мало игроков (%d/%d) -> переезд", playerNow, minPlayers))
+	local bridge = ReadJsonFile(BridgePath) or env.PS99_TRADE_BRIDGE or {}
+	local sniperCantJoin = (tonumber(bridge.sniperFullAt) and (os.time() - tonumber(bridge.sniperFullAt)) < 60)
+
+	if sniperCantJoin and freeNow < minBeforeMove and now >= NextSlotRetryAt then
+		NextSlotRetryAt = now + FULL_SERVER_RETRY_INTERVAL
+		SyncSellerBridge()
+		TeleportToSuitablePlaza(string.format("Снайпер не зашёл / слоты забиты (%d/%d) — повтор каждые 5 мин", freeNow, minBeforeMove), true)
 		return false
 	end
 
-	if freeNow < minBeforeMove then
-		local hasTrustedNow = HasTrustedOrFriendOnServer()
-		local now = os.clock()
-		if hasTrustedNow then
-			if LowSlotsHoldUntil <= now then
+	if (now - LastSlotCheckAt) >= SLOT_CHECK_INTERVAL then
+		LastSlotCheckAt = now
+		if freeNow < minBeforeMove then
+			if HasTrustedOrFriendOnServer() then
 				LowSlotsHoldUntil = now + TRADE_HOP_GRACE_SECONDS
-				PushLog("HOP-HOLD", string.format("Слотов %d/%d (доверенный игрок на сервере) — жду трейд %ds", freeNow, minBeforeMove, TRADE_HOP_GRACE_SECONDS))
-			end
-			if now < LowSlotsHoldUntil then
+				PushLog("HOP-HOLD", string.format("Проверка 15м: слотов %d/%d, но доверенный на сервере — жду %ds", freeNow, minBeforeMove, TRADE_HOP_GRACE_SECONDS))
 				return true
 			end
+			NextSlotRetryAt = now + FULL_SERVER_RETRY_INTERVAL
+			SyncSellerBridge()
+			TeleportToSuitablePlaza(string.format("Проверка 15м: не хватает слотов (%d/%d) -> свап", freeNow, minBeforeMove), true)
+			return false
+		else
+			NextSlotRetryAt = 0
 		end
-
-		LowSlotsHoldUntil = 0
-		TeleportToSuitablePlaza(string.format("Мало свободных слотов (%d/%d) -> переезд", freeNow, minBeforeMove))
-		return false
 	end
 
-	LowSlotsHoldUntil = 0
 	return true
 end
 
@@ -1434,7 +1448,7 @@ local function EnsureBoothOpen()
 end
 
 -- ============================================================================
--- МАРКЕТ, RAP И ФИКСАЦИЯ ЦЕНЫ
+-- МАРКЕТ, RAP И ПРАВИЛО ТОЛЬКО ДЛЯ ПРЕДМЕТОВ ИЗ ЛИСТА
 -- ============================================================================
 function MarketSync:LoadCache(forceDisk)
 	if self.LoadedOnce and not forceDisk and #self.Items > 0 then
@@ -1537,15 +1551,6 @@ function MarketSync:Search(query, catFilter)
 	return out
 end
 
-local function GetPetSubruleName(itemName, itemData)
-	local low = (tostring(itemName or "") .. " " .. tostring((type(itemData) == "table" and (itemData.id or itemData.Name)) or "")):lower()
-	if low:find("gargantuan", 1, true) then return "All Gargantuans" end
-	if low:find("titanic", 1, true) then return "All Titanics" end
-	if low:find("huge", 1, true) then return "All Huges" end
-	if low:find("exclusive", 1, true) then return "All Exclusives" end
-	return nil
-end
-
 local function GetLiveRap(itemName, category, itemData)
 	if RAPCmds and type(RAPCmds.Get) == "function" then
 		local ok, val = pcall(function()
@@ -1562,54 +1567,28 @@ local function GetLiveRap(itemName, category, itemData)
 	return 0
 end
 
--- Исправлено: приоритет % категории/предмета при изменении процента в общем каталоге
+-- Строго только предметы, добавленные в SellerState.items (вручную или после трейда)
 local function ResolveSellRule(itemName, rawCategory, itemData)
 	local cat = NormalizeCategory(rawCategory, itemName)
-	local catCfg = SellerState.categories[cat]
 	local key = NormalizeName(itemName)
 	local itemCfg = SellerState.items[key]
 
-	if catCfg and catCfg.enabled == false then return nil, cat end
-
-	if itemCfg then
-		if itemCfg.enabled == false then return nil, cat end
-		local manualStr = (itemCfg.manualPrice ~= "" and itemCfg.manualPrice) or (catCfg and catCfg.manualPrice) or ""
-		local pctStr = (catCfg and catCfg.rapPercent ~= "" and catCfg.rapPercent)
-			or (itemCfg.rapPercent ~= "" and itemCfg.rapPercent)
-			or (itemCfg.fromTrade and SellerState.tradeRapPercent)
-			or "105%"
-		return {
-			category = cat,
-			manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
-			rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
-		}, cat
+	if not itemCfg or itemCfg.enabled == false then
+		return nil, cat
 	end
 
-	if cat == "Pet" and catCfg and catCfg.autoSubrules == true then
-		local subName = GetPetSubruleName(itemName, itemData)
-		if subName and SellerState.petSubrules[subName] and SellerState.petSubrules[subName].enabled == true then
-			local subCfg = SellerState.petSubrules[subName]
-			local manualStr = (subCfg.manualPrice ~= "" and subCfg.manualPrice) or (catCfg.manualPrice) or ""
-			local pctStr = (subCfg.rapPercent ~= "" and subCfg.rapPercent) or (catCfg.rapPercent) or "105%"
-			return {
-				category = cat,
-				manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
-				rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
-			}, cat
-		end
-	end
+	local catCfg = SellerState.categories[cat]
+	local manualStr = (itemCfg.manualPrice ~= "" and itemCfg.manualPrice) or ""
+	local pctStr = (itemCfg.rapPercent ~= "" and itemCfg.rapPercent)
+		or (itemCfg.fromTrade and SellerState.tradeRapPercent)
+		or (catCfg and catCfg.rapPercent ~= "" and catCfg.rapPercent)
+		or "105%"
 
-	if catCfg then
-		local manualStr = catCfg.manualPrice or ""
-		local pctStr = (catCfg.rapPercent ~= "" and catCfg.rapPercent) or "105%"
-		return {
-			category = cat,
-			manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
-			rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
-		}, cat
-	end
-
-	return nil, cat
+	return {
+		category = cat,
+		manualPrice = manualStr ~= "" and select(1, ParsePrice(manualStr)) or nil,
+		rapPercent = select(1, ParseRapPercent(pctStr)) or 105,
+	}, cat
 end
 
 local function ComputeFreshPrice(itemName, category, itemData)
@@ -1627,7 +1606,8 @@ local function LockPriceForItem(itemName, category, itemData, forceRecompute)
 	local key = NormalizeName(itemName)
 	if key == "" then return nil, 0, "Misc" end
 	local rule, cat = ResolveSellRule(itemName, category, itemData)
-	local targetPct = rule and rule.rapPercent or 105
+	if not rule then return nil, 0, cat end
+	local targetPct = rule.rapPercent or 105
 	local existing = SellerState.lockedPrices[key]
 	if existing and tonumber(existing.price) and tonumber(existing.price) > 0 and not forceRecompute and tonumber(existing.pct) == tonumber(targetPct) then
 		return existing.price, existing.rap or 0, cat
@@ -2318,7 +2298,7 @@ local function RecoverMissingOrStuckTrade()
 end
 
 -- ============================================================================
--- ОТСЛЕЖИВАНИЕ ПРОДАЖ + СНЯТИЕ/ПЕРЕВЫСТАВЛЕНИЕ ЛОТОВ + РУЧНОЕ ОБНОВЛЕНИЕ RAP
+-- ОТСЛЕЖИВАНИЕ ПРОДАЖ + ВЫСТАВЛЕНИЕ ТОЛЬКО ПРЕДМЕТОВ ИЗ ЛИСТА
 -- ============================================================================
 local failedSkipCooldowns = {}
 local failedRemoveUids = {}
@@ -2381,7 +2361,7 @@ local function ClearWaitingForPrice(itemName)
 end
 
 local function RemoveSingleListingUid(uid)
-	if uid == nil then return false end
+	if uid == nil or os.clock() < BoothFullUntil then return false end
 	local sUid = tostring(uid)
 	if sUid == "" or (failedRemoveUids[sUid] and os.clock() < failedRemoveUids[sUid]) then
 		return false
@@ -2404,10 +2384,11 @@ local function RemoveSingleListingUid(uid)
 end
 
 local function RemoveStackListing(prev, st)
+	if os.clock() < BoothFullUntil then return false end
 	local tried = {}
 	local removedAny = false
 	local function rm(u)
-		if u == nil then return end
+		if u == nil or os.clock() < BoothFullUntil then return end
 		local su = tostring(u)
 		if su == "" or tried[su] then return end
 		tried[su] = true
@@ -2465,24 +2446,6 @@ local function InvokeCreateListing(uid, price, amount)
 	return nil, "no remote"
 end
 
-local function FreeOneBoothSlotForNewItem(protectKey)
-	if os.clock() < BoothFullUntil then return false end
-	for k, entry in pairs(activeStacks) do
-		if k ~= protectKey and type(entry) == "table" then
-			local isFresh = JustTradedItemKeys[NormalizeName(entry.name)] == true
-			if not isFresh then
-				if RemoveStackListing(entry, nil) then
-					PushLog("SLOT-FREE", "Освободил слот снятием лота: " .. tostring(entry.name))
-					activeStacks[k] = nil
-					task.wait(0.6)
-					return true
-				end
-			end
-		end
-	end
-	return false
-end
-
 local function IsNonStackableItem(category, itemData)
 	local cat = NormalizeCategory(category)
 	if cat == "Pet" then return true end
@@ -2503,27 +2466,32 @@ local function CollectInventoryStacks()
 				if type(itemData) == "table" then
 					local name = tostring(itemData.id or itemData.Name or "")
 					if name ~= "" then
-						local cat = NormalizeCategory(rawCat, name)
-						local uidStr = tostring(uid)
-						local amt = math.max(1, math.floor(tonumber(itemData._am or itemData.Amount) or 1))
-						if IsNonStackableItem(cat, itemData) then
-							local sKey = cat .. "::uid::" .. uidStr
-							stacks[sKey] = {
-								key = sKey, name = name, category = cat, totalAmount = 1,
-								firstUid = uid, uids = { uid }, sampleData = itemData, allowRelist = false,
-							}
-						else
-							local sKey = cat .. "::stack::" .. NormalizeName(name)
-							local entry = stacks[sKey]
-							if not entry then
-								entry = {
-									key = sKey, name = name, category = cat, totalAmount = 0,
-									firstUid = uid, uids = {}, sampleData = itemData, allowRelist = true,
+						local normKey = NormalizeName(name)
+						local itemCfg = SellerState.items[normKey]
+						-- Берём только предметы, которые добавлены в лист и включены
+						if itemCfg and itemCfg.enabled ~= false then
+							local cat = NormalizeCategory(rawCat, name)
+							local uidStr = tostring(uid)
+							local amt = math.max(1, math.floor(tonumber(itemData._am or itemData.Amount) or 1))
+							if IsNonStackableItem(cat, itemData) then
+								local sKey = cat .. "::uid::" .. uidStr
+								stacks[sKey] = {
+									key = sKey, name = name, category = cat, totalAmount = 1,
+									firstUid = uid, uids = { uid }, sampleData = itemData, allowRelist = false,
 								}
-								stacks[sKey] = entry
+							else
+								local sKey = cat .. "::stack::" .. normKey
+								local entry = stacks[sKey]
+								if not entry then
+									entry = {
+										key = sKey, name = name, category = cat, totalAmount = 0,
+										firstUid = uid, uids = {}, sampleData = itemData, allowRelist = true,
+									}
+									stacks[sKey] = entry
+								end
+								entry.totalAmount += amt
+								entry.uids[#entry.uids + 1] = uid
 							end
-							entry.totalAmount += amt
-							entry.uids[#entry.uids + 1] = uid
 						end
 					end
 				end
@@ -2572,6 +2540,7 @@ local function DetectSoldListings(currentStacks)
 end
 
 local function ClearDuplicateStackEntries(targetKey, st)
+	if os.clock() < BoothFullUntil then return end
 	local targetNorm = NormalizeName(st.name)
 	for k, entry in pairs(activeStacks) do
 		if k ~= targetKey and NormalizeName(entry.name) == targetNorm then
@@ -2615,13 +2584,6 @@ local function TryCreateStackListing(st, sellPrice)
 		lastReason = tostring(reason or "")
 		if lastReason:lower():find("max amount of listings", 1, true) then
 			maxListingsHit = true
-			if FreeOneBoothSlotForNewItem(st.key) then
-				created, reason = InvokeCreateListing(uid, sellPrice, st.totalAmount)
-				if created then
-					return uid, st.totalAmount, created, #candidateUids, "", false
-				end
-				lastReason = tostring(reason or "")
-			end
 			break
 		end
 	end
@@ -2652,7 +2614,7 @@ local function ManualRefreshRapAndRelist()
 	if Busy or not Alive then return end
 	Busy = true
 	pcall(function()
-		SetStatus("Ручное обновление RAP и перевыставка лотов...")
+		SetStatus("Ручное обновление RAP и перевыставка лотов из списка...")
 		MarketSync:Refresh(true)
 		local stacks = CollectInventoryStacks()
 		local relistedCount = 0
@@ -2717,6 +2679,19 @@ ProcessSellingCycle = function()
 		local stacks = CollectInventoryStacks()
 		DetectSoldListings(stacks)
 		PrepareGemPayoutQueueIfNeeded()
+
+		-- Снимаем активные лоты, если предмет удалили из списка или выключили
+		for sKey, prev in pairs(activeStacks) do
+			if os.clock() < BoothFullUntil then break end
+			local normName = NormalizeName(prev.name)
+			local itemCfg = SellerState.items[normName]
+			if not itemCfg or itemCfg.enabled == false then
+				RemoveStackListing(prev, nil)
+				activeStacks[sKey] = nil
+				PushLog("UNLIST", "Снят с продажи (не в списке / выключен): " .. tostring(prev.name))
+				task.wait(0.5)
+			end
+		end
 
 		if os.clock() < BoothFullUntil then
 			SetStatus(string.format("Стенд заполнен (пауза %ds) | Свободно слотов: %d/%d",
@@ -2798,15 +2773,6 @@ ProcessSellingCycle = function()
 				end
 			elseif rule and (not sellPrice or sellPrice <= 0) then
 				RegisterWaitingForPrice(st, cat)
-			else
-				local prev = activeStacks[sKey]
-				if prev then
-					handledAny = true
-					RemoveStackListing(prev, nil)
-					activeStacks[sKey] = nil
-					PushLog("UNLIST", "Снят с продажи (исключён): " .. tostring(st.name))
-					task.wait(0.5)
-				end
 			end
 		end
 
@@ -2817,7 +2783,7 @@ ProcessSellingCycle = function()
 				pcall(function() MarketUI:RefreshSearch() end)
 			end
 		end
-		SetStatus(string.format("Seller активен | Стенд открыт | Свободно слотов: %d/%d", EstimateCurrentFreeSlots(), GetServerMaxPlayers()))
+		SetStatus(string.format("Seller активен (только лист) | Свободно слотов: %d/%d", EstimateCurrentFreeSlots(), GetServerMaxPlayers()))
 	end)
 	Busy = false
 end
@@ -3002,18 +2968,18 @@ local function BuildUI()
 		SaveSellerNow(true)
 	end)
 
-	Btn(autoRow, "📡 Переезд Plaza", { Size = UDim2.fromOffset(175, 28), BackgroundColor3 = Theme.blue }, function()
-		task.spawn(function() TeleportToSuitablePlaza("Ручной переход в полузабитую Plaza") end)
+	Btn(autoRow, "📡 Свап сервера сейчас", { Size = UDim2.fromOffset(175, 28), BackgroundColor3 = Theme.blue }, function()
+		task.spawn(function() TeleportToSuitablePlaza("Ручной свап сервера", false) end)
 	end)
 
-	-- КАТЕГОРИИ И ПОДРАЗДЕЛЫ PET
+	-- КАТЕГОРИИ И ПОДРАЗДЕЛЫ PET (вспомогательные настройки % и ручных цен)
 	local catScroll = New("ScrollingFrame", {
 		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScrollBarThickness = 5,
 		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
 	}, pCats)
 	New("UIListLayout", { Padding = UDim.new(0, 5) }, catScroll)
 
-	Lbl(catScroll, "10 КАТЕГОРИЙ: Pet, Enchant, Egg, Lootbox, Cards, Ultimate, Booth, Hoverboard, Misc, Potion", 11, { Size = UDim2.new(1, -6, 0, 20) }, true)
+	Lbl(catScroll, "ВЫСТАВЛЯЮТСЯ ТОЛЬКО ПРЕДМЕТЫ ИЗ ЛИСТА. Здесь задаётся % RAP и прайс по умолчанию для категорий:", 11, { Size = UDim2.new(1, -6, 0, 20) }, true)
 
 	for _, cat in ipairs(ALL_CATEGORIES) do
 		local cState = SellerState.categories[cat]
@@ -3037,63 +3003,10 @@ local function BuildUI()
 						SellerState.lockedPrices[itemKey] = nil
 					end
 				end
-				for lockKey in pairs(SellerState.lockedPrices) do
-					if lockKey:find(cat:lower() .. "::", 1, true) then
-						SellerState.lockedPrices[lockKey] = nil
-					end
-				end
-				PushLog("CAT-PCT", string.format("%s: установлен процент %s", cat, fPct))
+				PushLog("CAT-PCT", string.format("%s: процент по умолчанию %s", cat, fPct))
 			end
 			SaveSellerNow(true)
 			pcall(RebuildSellList)
-		end)
-
-		if cat == "Pet" then
-			Btn(row, cState.autoSubrules and "Подр: ON" or "Подр: OFF", {
-				Size = UDim2.fromOffset(86, 24), Position = UDim2.fromOffset(320, 4),
-				BackgroundColor3 = cState.autoSubrules and Theme.blue or Theme.card2
-			}, function(b)
-				cState.autoSubrules = not cState.autoSubrules
-				b.Text = cState.autoSubrules and "Подр: ON" or "Подр: OFF"
-				b.BackgroundColor3 = cState.autoSubrules and Theme.blue or Theme.card2
-				SaveSellerNow(true)
-			end)
-		end
-
-		Btn(row, cState.enabled and "ON" or "OFF", {
-			Size = UDim2.fromOffset(52, 24), Position = UDim2.new(1, -60, 0, 4),
-			BackgroundColor3 = cState.enabled and Theme.accent or Theme.red
-		}, function(b)
-			cState.enabled = not cState.enabled
-			b.Text = cState.enabled and "ON" or "OFF"
-			b.BackgroundColor3 = cState.enabled and Theme.accent or Theme.red
-			SaveSellerNow(true)
-		end)
-	end
-
-	Lbl(catScroll, "ПОДРАЗДЕЛЫ PET", 11, { Size = UDim2.new(1, -6, 0, 22) }, true)
-	for _, subName in ipairs(PET_SUBRULES) do
-		local sCfg = SellerState.petSubrules[subName]
-		local sRow = New("Frame", { Size = UDim2.new(1, -6, 0, 30), BackgroundColor3 = Theme.card2, BorderSizePixel = 0 }, catScroll)
-		Round(sRow, 7)
-		Lbl(sRow, "  • " .. subName, 12, { Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(175, 30) })
-		local sMp = Box(sRow, sCfg.manualPrice, { Size = UDim2.fromOffset(80, 22), Position = UDim2.fromOffset(188, 4), PlaceholderText = "Прайс" })
-		local sPct = Box(sRow, sCfg.rapPercent, { Size = UDim2.fromOffset(72, 22), Position = UDim2.fromOffset(274, 4), PlaceholderText = "% RAP" })
-		Btn(sRow, "OK", { Size = UDim2.fromOffset(38, 22), Position = UDim2.fromOffset(352, 4), BackgroundColor3 = Theme.accent }, function()
-			if sMp.Text:gsub("%s", "") == "" then sCfg.manualPrice = ""
-			else local _, cMp = ParsePrice(sMp.Text); if cMp then sCfg.manualPrice = cMp; sMp.Text = cMp end end
-			local _, fPct = ParseRapPercent(sPct.Text)
-			if fPct then sCfg.rapPercent = fPct; sPct.Text = fPct end
-			SaveSellerNow(true)
-		end)
-		Btn(sRow, sCfg.enabled and "ON" or "OFF", {
-			Size = UDim2.fromOffset(52, 22), Position = UDim2.new(1, -60, 0, 4),
-			BackgroundColor3 = sCfg.enabled and Theme.accent or Theme.red
-		}, function(b)
-			sCfg.enabled = not sCfg.enabled
-			b.Text = sCfg.enabled and "ON" or "OFF"
-			b.BackgroundColor3 = sCfg.enabled and Theme.accent or Theme.red
-			SaveSellerNow(true)
 		end)
 	end
 
@@ -3114,7 +3027,7 @@ local function BuildUI()
 	}, pMarket)
 	New("UIListLayout", { Padding = UDim.new(0, 4) }, mResList)
 
-	Lbl(pMarket, "СПИСОК ПРЕДМЕТОВ И ТРЕЙДОВ", 11, { Position = UDim2.new(0, 0, 0.42, 2), Size = UDim2.new(1, 0, 0, 18) }, true)
+	Lbl(pMarket, "СПИСОК ПРЕДМЕТОВ НА ПРОДАЖУ (ТОЛЬКО ОНИ ВЫСТАВЛЯЮТСЯ)", 11, { Position = UDim2.new(0, 0, 0.42, 2), Size = UDim2.new(1, 0, 0, 18) }, true)
 	local sList = New("ScrollingFrame", {
 		Position = UDim2.new(0, 0, 0.42, 22), Size = UDim2.new(1, 0, 0.58, -22),
 		BackgroundTransparency = 1, ScrollBarThickness = 5, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y
@@ -3131,7 +3044,7 @@ local function BuildUI()
 			local tag = item.fromTrade and "[TRADE] " or ""
 			local lockedInfo = SellerState.lockedPrices[key]
 			local lockedTxt = lockedInfo and (" | Фикс: " .. Suffix(lockedInfo.price)) or ""
-			local statusTxt = (item.enabled == false) and "ИСКЛЮЧЁН" or ((item.manualPrice ~= "" and ("Прайс: " .. item.manualPrice)) or ("RAP: " .. tostring(item.rapPercent) .. lockedTxt))
+			local statusTxt = (item.enabled == false) and "ВЫКЛ." or ((item.manualPrice ~= "" and ("Прайс: " .. item.manualPrice)) or ("RAP: " .. tostring(item.rapPercent) .. lockedTxt))
 			Lbl(row, string.format("%s%s [%s] | %s", tag, item.name, item.category, statusTxt), 11, { Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -320, 1, 0) })
 			local eMp = Box(row, item.manualPrice, { Size = UDim2.fromOffset(66, 22), Position = UDim2.new(1, -310, 0, 4), PlaceholderText = "Прайс" })
 			local ePct = Box(row, item.rapPercent, { Size = UDim2.fromOffset(56, 22), Position = UDim2.new(1, -240, 0, 4), PlaceholderText = "%RAP" })
@@ -3143,12 +3056,12 @@ local function BuildUI()
 				SellerState.lockedPrices[key] = nil
 				SaveSellerNow(true); RebuildSellList()
 			end)
-			Btn(row, item.enabled ~= false and "ON" or "ИСКЛ.", {
+			Btn(row, item.enabled ~= false and "ON" or "OFF", {
 				Size = UDim2.fromOffset(54, 22), Position = UDim2.new(1, -154, 0, 4),
 				BackgroundColor3 = item.enabled ~= false and Theme.accent or Theme.orange
 			}, function(b)
 				item.enabled = not (item.enabled ~= false)
-				b.Text = item.enabled ~= false and "ON" or "ИСКЛ."
+				b.Text = item.enabled ~= false and "ON" or "OFF"
 				b.BackgroundColor3 = item.enabled ~= false and Theme.accent or Theme.orange
 				SaveSellerNow(true); RebuildSellList()
 			end)
@@ -3406,9 +3319,10 @@ local function BuildUI()
 			local s = SellerState.stats
 			statLbl.Text = string.format("Продаж: %d  |  Трейдов: %d  |  Выставлено: %d  |  Переездов: %d",
 				s.soldCount or 0, s.tradedIn or 0, s.listed or 0, s.relocated or 0)
-			slotLbl.Text = string.format("Мир: %s | Игроков: %d/%d | Свободно слотов: %d | Баланс: %s",
+			local slotCheckLeft = math.max(0, math.floor(SLOT_CHECK_INTERVAL - (os.clock() - LastSlotCheckAt)))
+			slotLbl.Text = string.format("Мир: %s | Свободно слотов: %d/%d | Пров. слотов через: %ds | Баланс: %s",
 				game.PlaceId == PLAZA_PLACE_ID and "Trading Plaza" or tostring(game.PlaceId),
-				EstimateCurrentPlayerCount(), GetServerMaxPlayers(), EstimateCurrentFreeSlots(),
+				EstimateCurrentFreeSlots(), GetServerMaxPlayers(), slotCheckLeft,
 				Suffix(GetCurrentDiamondsBalance()))
 			local hopLeft = PendingPostTradeHopAt and math.max(0, math.floor(PendingPostTradeHopAt - os.clock())) or 0
 			local periodicLeft = math.max(0, math.floor(PERIODIC_HOP_SECONDS - (os.clock() - LastPeriodicHopAt)))
